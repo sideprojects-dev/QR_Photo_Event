@@ -1,4 +1,5 @@
 import io as io_module
+import logging
 import os
 import uuid
 import warnings
@@ -9,7 +10,7 @@ from fastapi import APIRouter, UploadFile, File, HTTPException, Request
 from fastapi.responses import StreamingResponse, Response
 from PIL import Image, ImageOps
 
-from deps import get_supabase
+from deps import get_supabase, is_definitive_insert_rejection
 from perf_monitor import PerfTrace
 from guest_access import has_event_access
 from google_drive import (
@@ -23,6 +24,7 @@ from google_drive import (
 from upload_limits import MAX_IMAGE_BYTES, MAX_VIDEO_BYTES
 
 router = APIRouter(tags=["media"])
+logger = logging.getLogger(__name__)
 STREAM_CHUNK_BYTES = 1024 * 1024
 
 THUMBNAIL_FOLDER_NAME = "_thumbnails"
@@ -93,7 +95,8 @@ def save_media_record(
         .execute()
     )
 
-    record = result.data[0] if result.data else None
+    records = result.data
+    record = records[0] if isinstance(records, list) and len(records) == 1 else None
     return record if valid_saved_media(record, event_id, drive_file_id) else None
 
 
@@ -112,10 +115,12 @@ def find_saved_media(supabase, event_id, drive_file_id: str):
         .select("id, event_id, drive_file_id, content_type, created_at")
         .eq("drive_file_id", drive_file_id).limit(2).execute()
     )
-    records = result.data or []
-    if not records:
+    records = result.data
+    if records == []:
         return None
-    if len(records) != 1 or not valid_saved_media(records[0], event_id, drive_file_id):
+    if not isinstance(records, list) or len(records) != 1 or not valid_saved_media(
+        records[0], event_id, drive_file_id
+    ):
         raise RuntimeError("Media insert result could not be verified")
     return records[0]
 
@@ -865,6 +870,7 @@ def _process_upload(slug, file, access, trace):
         )
         raise HTTPException(status_code=503, detail=detail) from exc
 
+    insert_error = None
     try:
         with trace.step("supabase_media_insert"):
             media_record = save_media_record(
@@ -877,7 +883,9 @@ def _process_upload(slug, file, access, trace):
                 content_type=file.content_type,
                 size_bytes=file_size,
             )
-    except Exception:
+    except Exception as exc:
+        # A transport or response-decoding failure can happen after commit.
+        insert_error = exc
         media_record = None
 
     if media_record is None:
@@ -885,13 +893,15 @@ def _process_upload(slug, file, access, trace):
             with trace.step("supabase_media_verify"):
                 media_record = find_saved_media(supabase, event["id"], drive_file_id)
         except Exception as exc:
-            # The insert may have committed despite a failed response. Never
-            # delete a Drive file while its database state is unknown.
+            logger.warning(
+                "media_insert_unconfirmed event_id=%s upload_name=%s verification=%s",
+                event["id"], unique_name, type(exc).__name__,
+            )
             raise HTTPException(
                 status_code=503,
                 detail="Rezultatul salvării este neclar. Verifică manual Drive și baza de date."
             ) from exc
-        if media_record is None:
+        if media_record is None and is_definitive_insert_rejection(insert_error):
             cleaned = cleanup_created_drive_files(
                 drive, (preview_drive_file_id, thumbnail_drive_file_id, drive_file_id)
             )
@@ -899,7 +909,17 @@ def _process_upload(slug, file, access, trace):
                 "Salvarea a eșuat; curățarea din Drive necesită verificare manuală."
                 if not cleaned else "Salvarea materialului a eșuat."
             )
-            raise HTTPException(status_code=503, detail=detail)
+            raise HTTPException(status_code=503, detail=detail) from insert_error
+        if media_record is None:
+            logger.warning(
+                "media_insert_unconfirmed event_id=%s upload_name=%s insert_result=%s",
+                event["id"], unique_name,
+                type(insert_error).__name__ if insert_error else "invalid_response",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Rezultatul salvării este neclar. Verifică manual Drive și baza de date înainte de a reîncerca.",
+            ) from insert_error
 
     return {
         "success": True,
