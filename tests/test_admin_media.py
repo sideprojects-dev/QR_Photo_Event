@@ -51,22 +51,33 @@ def database(record=None, deleted=None):
     return db, media, media_query, delete_query
 
 
-def drive_mock(fail_trash=None):
+def drive_http_error(status):
+    return HttpError(Response({"status": status}), b"private Drive detail")
+
+
+def drive_mock(*, get_errors=None, already_trashed=(), update_errors=None):
     drive = Mock()
     files = drive.files.return_value
-    files.get.side_effect = lambda **kwargs: SimpleNamespace(
-        execute=lambda: {"trashed": False}
-    )
+    get_errors = get_errors or {}
+    update_errors = update_errors or {}
     actions = []
 
-    def update(**kwargs):
-        def execute():
-            actions.append((kwargs["fileId"], kwargs["body"]["trashed"]))
-            if kwargs["fileId"] == fail_trash and kwargs["body"]["trashed"]:
-                raise RuntimeError("private Drive detail")
-            return {"id": kwargs["fileId"]}
-        return SimpleNamespace(execute=execute)
+    def get(**kwargs):
+        request = Mock()
+        file_id = kwargs["fileId"]
+        request.execute.return_value = {"trashed": file_id in already_trashed}
+        request.execute.side_effect = get_errors.get(file_id)
+        return request
 
+    def update(**kwargs):
+        action = (kwargs["fileId"], kwargs["body"]["trashed"])
+        actions.append(action)
+        request = Mock()
+        request.execute.return_value = {"trashed": action[1]}
+        request.execute.side_effect = update_errors.get(action)
+        return request
+
+    files.get.side_effect = get
     files.update.side_effect = update
     return drive, actions
 
@@ -138,7 +149,8 @@ class AdminMediaTests(unittest.TestCase):
             response = client.delete(BASE + "/m1", headers=HEADERS)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "deleted")
-        self.assertEqual(actions, [("original", True), ("thumb", True), ("preview", True)])
+        self.assertEqual(actions, [("thumb", True), ("preview", True), ("original", True)])
+        drive.files.return_value.delete.assert_not_called()
         self.assertEqual(delete_query.eq.call_count, 2)
         delete_query.eq.assert_any_call("event_id", 7)
 
@@ -146,13 +158,30 @@ class AdminMediaTests(unittest.TestCase):
         record = {"id": "m1", "event_id": 7, "drive_file_id": "original",
                   "thumbnail_drive_file_id": "thumb"}
         db, media, _, _ = database([record])
-        drive, actions = drive_mock(fail_trash="thumb")
+        drive, actions = drive_mock(update_errors={("original", True): drive_http_error(404)})
         env, password, supabase, drive_patch, client = self.client(db, drive)
         with env, password, supabase, drive_patch, client:
             response = client.delete(BASE + "/m1", headers=HEADERS)
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private Drive detail", response.text)
-        self.assertEqual(actions, [("original", True), ("thumb", True), ("original", False)])
+        self.assertIn("Verifică accesul contului Drive", response.json()["detail"])
+        self.assertEqual(actions, [("thumb", True), ("original", True), ("thumb", False)])
+        media.delete.assert_not_called()
+
+    def test_drive_restore_failure_after_partial_changes_requires_manual_review(self):
+        record = {"id": "m1", "event_id": 7, "drive_file_id": "original",
+                  "thumbnail_drive_file_id": "thumb", "preview_drive_file_id": "preview"}
+        db, media, _, _ = database([record])
+        drive, actions = drive_mock(
+            already_trashed=("preview",),
+            update_errors={("original", True): TimeoutError(), ("thumb", False): drive_http_error(503)},
+        )
+        env, password, supabase, drive_patch, client = self.client(db, drive)
+        with env, password, supabase, drive_patch, client:
+            response = client.delete(BASE + "/m1", headers=HEADERS)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("verificare manuală", response.json()["detail"])
+        self.assertEqual(actions, [("thumb", True), ("original", True), ("thumb", False)])
         media.delete.assert_not_called()
 
     def test_rollback_failure_is_reported_for_manual_repair(self):
@@ -218,27 +247,66 @@ class AdminMediaTests(unittest.TestCase):
         self.assertEqual(response.json()["status"], "already_deleted")
         self.assertEqual(actions, [("original", True)])
 
-    def test_already_trashed_or_missing_drive_file_can_be_reconciled(self):
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                record = {"id": "m1", "event_id": 7, "drive_file_id": "original"}
-                db, _, _, _ = database([record], [record])
-                drive, actions = drive_mock()
-                if missing:
-                    drive.files.return_value.get.side_effect = lambda **kwargs: SimpleNamespace(
-                        execute=lambda: (_ for _ in ()).throw(
-                            HttpError(Response({"status": 404}), b"not found")
-                        )
-                    )
-                else:
-                    drive.files.return_value.get.side_effect = lambda **kwargs: SimpleNamespace(
-                        execute=lambda: {"trashed": True}
-                    )
+    def test_confirmed_trashed_original_can_be_reconciled(self):
+        record = {"id": "m1", "event_id": 7, "drive_file_id": "original"}
+        db, media, _, _ = database([record], [record])
+        drive, actions = drive_mock(already_trashed=("original",))
+        env, password, supabase, drive_patch, client = self.client(db, drive)
+        with env, password, supabase, drive_patch, client:
+            response = client.delete(BASE + "/m1", headers=HEADERS)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(actions, [])
+        media.delete.assert_called_once()
+
+    def test_uncertain_original_drive_state_preserves_record(self):
+        record = {"id": "m1", "event_id": 7, "drive_file_id": "original"}
+        cases = (
+            (drive_http_error(404), "Verifică accesul contului Drive"),
+            (drive_http_error(403), "Verifică accesul contului Drive"),
+            (TimeoutError("private Drive detail"), "Verifică Coșul Drive"),
+            (drive_http_error(503), "Verifică Coșul Drive"),
+        )
+        for error, message in cases:
+            with self.subTest(error=error):
+                db, media, _, _ = database([record])
+                drive, actions = drive_mock(get_errors={"original": error})
                 env, password, supabase, drive_patch, client = self.client(db, drive)
                 with env, password, supabase, drive_patch, client:
                     response = client.delete(BASE + "/m1", headers=HEADERS)
-                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn(message, response.json()["detail"])
+                self.assertNotIn("private Drive detail", response.text)
                 self.assertEqual(actions, [])
+                drive.files.return_value.delete.assert_not_called()
+                media.delete.assert_not_called()
+
+    def test_unavailable_thumbnail_or_preview_never_moves_the_original(self):
+        record = {"id": "m1", "event_id": 7, "drive_file_id": "original",
+                  "thumbnail_drive_file_id": "thumb", "preview_drive_file_id": "preview"}
+        for file_id in ("thumb", "preview"):
+            with self.subTest(file_id=file_id):
+                db, media, _, _ = database([record])
+                drive, actions = drive_mock(get_errors={file_id: drive_http_error(404)})
+                env, password, supabase, drive_patch, client = self.client(db, drive)
+                with env, password, supabase, drive_patch, client:
+                    response = client.delete(BASE + "/m1", headers=HEADERS)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(actions, [])
+                drive.files.return_value.delete.assert_not_called()
+                media.delete.assert_not_called()
+
+    def test_unconfirmed_trash_update_preserves_record(self):
+        record = {"id": "m1", "event_id": 7, "drive_file_id": "original"}
+        db, media, _, _ = database([record])
+        drive, _ = drive_mock()
+        drive.files.return_value.update.side_effect = None
+        drive.files.return_value.update.return_value.execute.return_value = {"trashed": False}
+        env, password, supabase, drive_patch, client = self.client(db, drive)
+        with env, password, supabase, drive_patch, client:
+            response = client.delete(BASE + "/m1", headers=HEADERS)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Verifică Coșul Drive", response.json()["detail"])
+        media.delete.assert_not_called()
 
     def test_dashboard_counts_are_admin_only(self):
         db = Mock()

@@ -90,6 +90,19 @@ absente din foldere și fișierele fără referință. Nu modifică și nu șter
 Un fișier mutat în afara folderului sau adăugat manual poate apărea în raport;
 verifică rezultatele înainte de orice intervenție.
 
+Dacă serverul raportează un rezultat neclar la salvarea unui material,
+verifică galeria și raportul de consistență înainte de a repeta uploadul.
+Mesajul `media_insert_unconfirmed` din log indică ID-ul intern al
+evenimentului și numele generat pentru original. La o creare neclară a unui
+eveniment, reîncarcă lista Admin și verifică asocierea cu locația și folderul
+Drive înainte de a repeta cererea. Un eveniment deja creat poate fi activat din
+listă.
+
+La ștergerea unui material din Admin, un fișier inaccesibil în Drive oprește
+ștergerea referințelor Supabase, chiar dacă fișierul inaccesibil este doar o
+miniatură sau un preview. Verifică permisiunile contului Drive și Coșul conform
+mesajului afișat înainte de a reîncerca.
+
 Codurile QR se descarcă din panoul Admin al serverului pe care va fi folosită
 aplicația. Codul permanent al locației duce la evenimentul ei activ. Linkul
 conține un cod de acces și poate fi distribuit mai departe de oricine îl are.
