@@ -3,6 +3,7 @@ import threading
 from secrets import compare_digest
 
 from fastapi import HTTPException, Header
+from postgrest.exceptions import APIError
 from supabase import create_client
 
 from config import ADMIN_PASSWORD
@@ -24,6 +25,14 @@ def get_supabase():
         _thread_local.supabase_client = client
         _thread_local.supabase_config = config
     return client
+
+
+def is_definitive_insert_rejection(exc: Exception | None) -> bool:
+    # Only explicit PostgreSQL constraint and permission failures establish
+    # that the insert rolled back. Gateway statuses and transport errors do not.
+    return isinstance(exc, APIError) and exc.code in (
+        "23502", "23503", "23505", "23514", "23P01", "42501",
+    )
 
 
 def count_rows(supabase, table: str, filters=(), media_kind: str | None = None) -> int:

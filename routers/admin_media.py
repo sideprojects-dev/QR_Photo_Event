@@ -94,17 +94,19 @@ def list_admin_media(
     }
 
 
-def _is_missing_drive_file(exc: HttpError) -> bool:
-    return getattr(getattr(exc, "resp", None), "status", None) == 404
+def _set_trashed(drive, file_id: str, trashed: bool) -> None:
+    metadata = drive.files().update(
+        fileId=file_id, body={"trashed": trashed}, fields="trashed"
+    ).execute()
+    if not isinstance(metadata, dict) or metadata.get("trashed") is not trashed:
+        raise RuntimeError("Drive did not confirm the requested Trash state")
 
 
 def _restore_trashed(drive, file_ids: list[str]) -> bool:
     restored = True
     for file_id in reversed(file_ids):
         try:
-            drive.files().update(
-                fileId=file_id, body={"trashed": False}, fields="id"
-            ).execute()
+            _set_trashed(drive, file_id, False)
         except Exception:
             restored = False
     return restored
@@ -134,35 +136,50 @@ def _delete_admin_media_locked(slug: str, media_id: str, response: Response):
         raise HTTPException(status_code=404, detail="Materialul nu există în acest eveniment.")
 
     record = record_result.data[0]
+    original_id = record.get("drive_file_id")
+    # Check every reference before changing Drive and move the original last.
     file_ids = list(dict.fromkeys(
         file_id for file_id in (
-            record.get("drive_file_id"),
             record.get("thumbnail_drive_file_id"),
             record.get("preview_drive_file_id"),
-        ) if file_id
+        ) if file_id and file_id != original_id
     ))
+    if original_id:
+        file_ids.append(original_id)
     newly_trashed = []
     try:
         drive = get_drive_service()
+        to_trash = []
         for file_id in file_ids:
-            try:
-                metadata = drive.files().get(fileId=file_id, fields="trashed").execute()
-            except HttpError as exc:
-                if _is_missing_drive_file(exc):
-                    continue
-                raise
-            if metadata.get("trashed"):
-                continue
-            drive.files().update(
-                fileId=file_id, body={"trashed": True}, fields="id"
-            ).execute()
+            # A 404 may indicate lost access. Only confirmed Trash state lets
+            # us proceed without moving a referenced file ourselves.
+            metadata = drive.files().get(fileId=file_id, fields="trashed").execute()
+            trashed = metadata.get("trashed") if isinstance(metadata, dict) else None
+            if trashed is False:
+                to_trash.append(file_id)
+            elif trashed is not True:
+                raise RuntimeError("Drive did not return the Trash state")
+        for file_id in to_trash:
+            _set_trashed(drive, file_id, True)
             newly_trashed.append(file_id)
     except Exception as exc:
         restored = _restore_trashed(drive, newly_trashed) if newly_trashed else True
-        detail = (
-            "Ștergerea din Drive a eșuat; restaurarea necesită verificare manuală."
-            if not restored else "Ștergerea din Drive a eșuat. Materialul a fost păstrat."
-        )
+        status = exc.resp.status if isinstance(exc, HttpError) else None
+        if not restored:
+            detail = (
+                "Ștergerea din Drive a eșuat, iar restaurarea necesită verificare manuală. "
+                "Referințele au fost păstrate."
+            )
+        elif status in (401, 403, 404):
+            detail = (
+                "Accesul la un fișier din Drive nu a putut fi confirmat. Referințele au fost păstrate. "
+                "Verifică accesul contului Drive și Coșul înainte de a reîncerca."
+            )
+        else:
+            detail = (
+                "Ștergerea din Drive nu a putut fi confirmată. Referințele au fost păstrate. "
+                "Verifică Coșul Drive înainte de a reîncerca."
+            )
         raise HTTPException(status_code=503, detail=detail) from exc
 
     try:

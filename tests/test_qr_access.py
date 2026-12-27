@@ -149,7 +149,9 @@ class QRAccessTests(unittest.TestCase):
                     SimpleNamespace(data=[])
                 )
                 event_table.insert.return_value.execute.return_value = (
-                    SimpleNamespace(data=[{"id": 7}])
+                    SimpleNamespace(data=[{
+                        "id": 7, "slug": "new-event", "location_id": 9, "folder_id": "event-folder",
+                    }])
                 )
                 db.rpc.return_value.execute.return_value = (
                     SimpleNamespace(data={"result": "activated"})

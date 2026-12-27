@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
+from httpx import ReadTimeout
+from postgrest.exceptions import APIError
 
 import deps
 from main import app
@@ -22,6 +24,7 @@ TEST_ENV = {
     "QR_ACCESS_SECRET": "test-secret-with-at-least-32-characters",
 }
 ADMIN = {"x-admin-password": TEST_ENV["ADMIN_PASSWORD"]}
+CREATED_EVENT = {"id": 2, "slug": "event-b", "location_id": 9, "folder_id": "new-folder"}
 
 
 class AtomicActivationTests(unittest.TestCase):
@@ -75,7 +78,11 @@ class AtomicActivationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         db.rpc.assert_not_called()
 
-    def test_new_event_remains_archived_if_activation_fails(self):
+    def create_event(
+        self, *, insert_rows=(CREATED_EVENT,), insert_error=None, folder_rows=(),
+        lookup_error=None, activation_error=None, existing=(), drive_folder="new-folder",
+        drive_error=None,
+    ):
         db = Mock()
         location_table = Mock()
         event_table = Mock()
@@ -85,17 +92,22 @@ class AtomicActivationTests(unittest.TestCase):
         location_table.select.return_value.eq.return_value.limit.return_value.execute.return_value = (
             SimpleNamespace(data=[{"id": 9, "folder_id": "location-folder"}])
         )
-        event_table.select.return_value.eq.return_value.execute.return_value = (
-            SimpleNamespace(data=[])
-        )
-        event_table.insert.return_value.execute.return_value = (
-            SimpleNamespace(data=[{"id": 2}])
-        )
-        db.rpc.return_value.execute.side_effect = RuntimeError("simulated DB failure")
+        slug_query = Mock()
+        slug_query.eq.return_value.execute.return_value = SimpleNamespace(data=list(existing))
+        folder_query = Mock()
+        folder_lookup = folder_query.eq.return_value.limit.return_value.execute
+        folder_lookup.return_value = SimpleNamespace(data=list(folder_rows))
+        folder_lookup.side_effect = lookup_error
+        event_table.select.side_effect = [slug_query, folder_query]
+        insert = event_table.insert.return_value.execute
+        insert.return_value = SimpleNamespace(data=list(insert_rows))
+        insert.side_effect = insert_error
+        db.rpc.return_value.execute.return_value = SimpleNamespace(data={"result": "activated"})
+        db.rpc.return_value.execute.side_effect = activation_error
         drive = Mock()
-        drive.files.return_value.create.return_value.execute.return_value = (
-            {"id": "new-folder"}
-        )
+        create_folder = drive.files.return_value.create.return_value.execute
+        create_folder.return_value = {"id": drive_folder}
+        create_folder.side_effect = drive_error
         with (patch.dict(os.environ, TEST_ENV),
               patch.object(deps, "ADMIN_PASSWORD", TEST_ENV["ADMIN_PASSWORD"]),
               patch.object(events, "get_supabase", return_value=db),
@@ -105,10 +117,118 @@ class AtomicActivationTests(unittest.TestCase):
                 "/api/create-event?event_name=Event%20B&location_slug=venue",
                 headers=ADMIN,
             )
+        return response, event_table, db.rpc, drive.files.return_value, folder_query
+
+    def test_confirmed_event_is_inserted_as_archived_then_activated_once(self):
+        response, table, rpc, files, folder_query = self.create_event()
+        self.assertEqual(response.status_code, 200)
+        with patch.dict(os.environ, TEST_ENV):
+            self.assertTrue(response.json()["url"].endswith(
+                f"/event/event-b?access={event_token(2)}"
+            ))
+        self.assertEqual(response.json()["folder_id"], "new-folder")
+        self.assertEqual(response.json()["location_id"], 9)
+        self.assertEqual(table.insert.call_args.args[0]["status"], "archived")
+        table.insert.return_value.execute.assert_called_once()
+        table.update.assert_not_called()
+        folder_query.eq.assert_not_called()
+        files.delete.assert_not_called()
+        rpc.assert_called_once_with("activate_event_atomic", {
+            "p_event_slug": "event-b", "p_location_slug": "venue"
+        })
+
+    def test_new_event_remains_archived_if_activation_fails(self):
+        response, table, rpc, files, folder_query = self.create_event(
+            activation_error=ReadTimeout("private activation detail"),
+        )
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(event_table.insert.call_args.args[0]["status"], "archived")
-        event_table.update.assert_not_called()
-        drive.files.return_value.delete.assert_not_called()
+        self.assertIn("Evenimentul a fost creat", response.json()["detail"])
+        self.assertNotIn("private activation detail", response.text)
+        self.assertEqual(table.insert.call_args.args[0]["status"], "archived")
+        table.update.assert_not_called()
+        rpc.return_value.execute.assert_called_once()
+        folder_query.eq.assert_not_called()
+        files.delete.assert_not_called()
+
+    def test_definite_rejections_compensate_only_unreferenced_new_folder(self):
+        for code, status in (("23505", 409), ("23503", 503)):
+            with self.subTest(code=code):
+                response, table, rpc, files, folder_query = self.create_event(
+                    insert_error=APIError({"code": code, "message": "private row data"}),
+                )
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn("private row data", response.text)
+                table.insert.return_value.execute.assert_called_once()
+                folder_query.eq.assert_called_once_with("folder_id", "new-folder")
+                files.delete.assert_called_once_with(fileId="new-folder")
+                rpc.assert_not_called()
+
+    def test_lost_insert_response_recovers_only_the_matching_event(self):
+        response, table, rpc, files, folder_query = self.create_event(
+            insert_error=ReadTimeout("response lost"), folder_rows=(CREATED_EVENT,),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["slug"], "event-b")
+        table.insert.return_value.execute.assert_called_once()
+        folder_query.eq.assert_called_once_with("folder_id", "new-folder")
+        files.delete.assert_not_called()
+        rpc.return_value.execute.assert_called_once()
+
+    def test_unconfirmed_creation_preserves_folder_and_skips_activation(self):
+        for error, lookup_error in ((ReadTimeout("commit pending"), None),
+                                    (ReadTimeout("commit pending"), ReadTimeout("lookup failed")),
+                                    (None, None)):
+            with self.subTest(error=error, lookup_error=lookup_error):
+                response, table, rpc, files, folder_query = self.create_event(
+                    insert_rows=[], insert_error=error, lookup_error=lookup_error,
+                )
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("neclar", response.json()["detail"])
+                self.assertNotIn("success", response.json())
+                table.insert.return_value.execute.assert_called_once()
+                folder_query.eq.assert_called_once_with("folder_id", "new-folder")
+                files.delete.assert_not_called()
+                rpc.assert_not_called()
+
+    def test_rejection_preserves_a_referenced_folder_or_failed_lookup(self):
+        for rows, lookup_error in (((dict(CREATED_EVENT, slug="another-event"),), None),
+                                   ((), ReadTimeout("lookup failed"))):
+            with self.subTest(rows=rows, lookup_error=lookup_error):
+                response, _, rpc, files, _ = self.create_event(
+                    insert_error=APIError({"code": "23505"}),
+                    folder_rows=rows, lookup_error=lookup_error,
+                )
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("Verifică manual folderul", response.json()["detail"])
+                files.delete.assert_not_called()
+                rpc.assert_not_called()
+
+    def test_mismatched_event_cannot_be_activated_during_reconciliation(self):
+        for field, value in (("location_id", 8), ("folder_id", "old-folder"), ("slug", "other-event")):
+            with self.subTest(field=field):
+                row = dict(CREATED_EVENT, **{field: value})
+                response, _, rpc, files, _ = self.create_event(insert_rows=(row,), folder_rows=(row,))
+                self.assertEqual(response.status_code, 503)
+                files.delete.assert_not_called()
+                rpc.assert_not_called()
+
+    def test_existing_slug_stops_retry_before_creating_another_folder(self):
+        response, table, rpc, files, _ = self.create_event(existing=({"id": 2},))
+        self.assertEqual(response.status_code, 409)
+        table.insert.assert_not_called()
+        files.create.assert_not_called()
+        files.delete.assert_not_called()
+        rpc.assert_not_called()
+
+    def test_unknown_folder_creation_does_not_insert_or_delete(self):
+        for folder_id, error in ((None, None), ("location-folder", None),
+                                 (None, ReadTimeout("folder response lost"))):
+            with self.subTest(folder_id=folder_id, error=error):
+                response, table, rpc, files, _ = self.create_event(drive_folder=folder_id, drive_error=error)
+                self.assertEqual(response.status_code, 503)
+                table.insert.assert_not_called()
+                files.delete.assert_not_called()
+                rpc.assert_not_called()
 
     def test_concurrent_http_requests_each_use_database_rpc(self):
         # This verifies routing only; actual row locking needs PostgreSQL.

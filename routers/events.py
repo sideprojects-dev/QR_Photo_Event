@@ -1,17 +1,19 @@
 import os
 import io as io_module
 import json
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 import qrcode
 
-from deps import get_supabase, require_admin
+from deps import get_supabase, is_definitive_insert_rejection, require_admin
 from guest_access import absolute_guest_url, event_path, has_event_access
 from google_drive import get_drive_service
 
 router = APIRouter(tags=["events"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("/event/{slug}")
@@ -94,6 +96,19 @@ def event_page(slug: str, access: str | None = None):
     })
 
 
+def _confirmed_event_id(rows, slug, location_id, folder_id):
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    if (
+        row.get("slug") == slug
+        and str(row.get("location_id")) == str(location_id)
+        and row.get("folder_id") == folder_id
+    ):
+        return row.get("id") or None
+    return None
+
+
 @router.post("/api/create-event", dependencies=[Depends(require_admin)])
 async def api_create_event(event_name: str, location_slug: str, request: Request, response: Response):
     event_name = event_name.strip()
@@ -158,12 +173,8 @@ async def api_create_event(event_name: str, location_slug: str, request: Request
             detail="Există deja un eveniment cu acest nume."
         )
 
-    drive = get_drive_service()
-
-    folder_id = None
-
     try:
-        # Create event folder inside the location folder
+        drive = get_drive_service()
         folder = drive.files().create(
             body={
                 "name": event_name,
@@ -172,9 +183,21 @@ async def api_create_event(event_name: str, location_slug: str, request: Request
             },
             fields="id"
         ).execute()
+    except Exception as exc:
+        logger.warning(
+            "event_folder_create_failed location_id=%s error=%s", location_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Crearea folderului Drive nu a putut fi confirmată. Verifică Drive înainte de a reîncerca.",
+        ) from exc
 
-        folder_id = folder["id"]
+    folder_id = folder.get("id") if isinstance(folder, dict) else None
+    if not isinstance(folder_id, str) or not folder_id or folder_id == location_folder_id:
+        raise HTTPException(status_code=503, detail="Drive nu a confirmat un folder nou pentru eveniment.")
 
+    insert_error = None
+    try:
         # Keep the current Master QR destination until the new event exists.
         # Its activation below is one database transaction.
         result = (
@@ -191,21 +214,59 @@ async def api_create_event(event_name: str, location_slug: str, request: Request
             .execute()
         )
 
-    except Exception:
-        # Avoid leaving an orphan folder if Supabase insert fails
-        if folder_id:
-            try:
-                drive.files().delete(fileId=folder_id).execute()
-            except Exception:
-                pass
+        event_id = _confirmed_event_id(result.data, slug, location_id, folder_id)
+    except Exception as exc:
+        insert_error = exc
+        event_id = None
 
-        raise
+    if event_id is None:
+        try:
+            # Search by folder to detect references even from a different event.
+            rows = (
+                supabase.table("events").select("id, slug, location_id, folder_id")
+                .eq("folder_id", folder_id).limit(2).execute()
+            ).data
+        except Exception as exc:
+            logger.warning(
+                "event_insert_verification_failed location_id=%s folder_suffix=%s error=%s",
+                location_id, folder_id[-8:], type(exc).__name__,
+            )
+            rows = None
+        event_id = _confirmed_event_id(rows, slug, location_id, folder_id)
 
-    if not result.data or not result.data[0].get("id"):
-        raise HTTPException(
-            status_code=503,
-            detail="Rezultatul creării este neclar. Verifică evenimentul înainte de a reîncerca.",
-        )
+        if event_id is None and is_definitive_insert_rejection(insert_error):
+            folder_removed = False
+            # A negative lookup is only a guard against existing references.
+            # The PostgreSQL rejection independently establishes rollback.
+            if rows == []:
+                try:
+                    drive.files().delete(fileId=folder_id).execute()
+                    folder_removed = True
+                except Exception as exc:
+                    logger.warning(
+                        "event_folder_cleanup_failed location_id=%s folder_suffix=%s error=%s",
+                        location_id, folder_id[-8:], type(exc).__name__,
+                    )
+
+            conflict = getattr(insert_error, "code", None) == "23505"
+            detail = (
+                "Crearea evenimentului a întâmpinat un conflict. Reîncarcă lista."
+                if conflict else "Baza de date a respins crearea evenimentului."
+            )
+            if not folder_removed:
+                detail += " Verifică manual folderul Drive."
+            raise HTTPException(status_code=409 if conflict else 503, detail=detail) from insert_error
+
+        if event_id is None:
+            logger.warning(
+                "event_insert_unconfirmed location_id=%s folder_suffix=%s insert_result=%s",
+                location_id, folder_id[-8:],
+                type(insert_error).__name__ if insert_error else "invalid_response",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Rezultatul creării este neclar. Reîncarcă lista și verifică Drive înainte de a reîncerca.",
+            ) from insert_error
 
     try:
         activate_event_in_db(supabase, slug, location_slug)
@@ -221,7 +282,7 @@ async def api_create_event(event_name: str, location_slug: str, request: Request
     return {
         "success": True,
         "slug": slug,
-        "url": absolute_guest_url(request, event_path(slug, result.data[0]["id"])),
+        "url": absolute_guest_url(request, event_path(slug, event_id)),
         "folder_id": folder_id,
         "location_id": location_id
     }
