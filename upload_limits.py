@@ -9,8 +9,14 @@ from perf_monitor import PerfTrace
 
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+# One Pillow job at a time on the 512 MiB deployment. Native decoders and
+# resamplers have different peak allocations for the same pixel count.
+MAX_IMAGE_PIXELS = {"JPEG": 50_000_000, "PNG": 25_000_000, "WEBP": 13_000_000}
+MAX_JPEG_DECODE_BYTES = 200 * 1024 * 1024
 MAX_VIDEO_BYTES = 250 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_VIDEO_BYTES + 1024 * 1024
+UPLOAD_ERROR_HEADER = "X-Upload-Error"
+UPLOAD_BYTES_LIMIT = "upload_bytes_limit"
 DEFAULT_MAX_ACTIVE_UPLOADS = 3
 DEFAULT_UPLOADS_PER_MINUTE = 120
 DEFAULT_UPLOAD_BURST = 30
@@ -145,5 +151,6 @@ class UploadBodyLimitMiddleware:
         response = PlainTextResponse(
             "Upload request is too large.",
             status_code=413,
+            headers={UPLOAD_ERROR_HEADER: UPLOAD_BYTES_LIMIT},
         )
         await response(scope, receive, send)

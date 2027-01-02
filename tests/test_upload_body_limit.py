@@ -31,6 +31,7 @@ class UploadBodyLimitTests(unittest.TestCase):
                 files={"file": ("video.mp4", b"123456789", "video/mp4")},
             )
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "upload_bytes_limit")
 
     def test_received_chunks_are_counted_without_content_length(self):
         async def consume_body(scope, receive, send):
@@ -57,6 +58,7 @@ class UploadBodyLimitTests(unittest.TestCase):
         asyncio.run(middleware(scope, receive, send))
 
         self.assertEqual(sent[0]["status"], 413)
+        self.assertIn((b"x-upload-error", b"upload_bytes_limit"), sent[0]["headers"])
 
     def test_understated_content_length_does_not_bypass_limit(self):
         async def consume_body(scope, receive, send):

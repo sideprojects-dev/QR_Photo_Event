@@ -1,4 +1,4 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=8'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
 
@@ -8,65 +8,96 @@ let firstThumbnailStarted = null
 let firstThumbnailMeasured = false
 let firstThumbnailFramePending = false
 let galleryLoadId = 0
+let activeLoad = null
+let pendingRefresh = false
+let reportRefresh = false
+let refreshFailed = false
+const MEDIA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-export async function loadGallery(
-    reset = false
-) {
-    const eventSlug =
-        window.EVENT_SLUG
+function updateRefreshButton() {
+    const button = document.getElementById('btnRefreshGallery')
+    if (button) button.hidden = !refreshFailed && state.unconfirmedUploads.size === 0
+}
 
-    if (
-        !eventSlug ||
-        state.galleryLoading
-    ) {
-        return
+export function setGalleryRecovery(file, unresolved) {
+    if (unresolved) state.unconfirmedUploads.add(file)
+    else state.unconfirmedUploads.delete(file)
+    updateRefreshButton()
+}
+
+export function refreshGallery() {
+    return loadGallery(true, true)
+}
+
+export function loadGallery(reset = false, reportResult = false) {
+    const eventSlug = window.EVENT_SLUG
+    const grid = document.getElementById('galleryGrid')
+    const emptyState = document.getElementById('galleryEmpty')
+    const message = document.getElementById('galleryMessage')
+    const loadMoreButton = document.getElementById('btnLoadMore')
+    if (!eventSlug || !grid || !emptyState || !message || !loadMoreButton) return
+
+    reportRefresh ||= reportResult
+    if (activeLoad) {
+        if (reset) {
+            pendingRefresh = true
+            emptyState.style.display = 'none'
+            message.textContent = 'Galeria se va actualiza după solicitarea în curs…'
+        }
+        return activeLoad
     }
 
-    const grid =
-        document.getElementById(
-            'galleryGrid'
-        )
+    state.galleryLoading = true
+    loadMoreButton.disabled = true
+    activeLoad = (async () => {
+        try {
+            do {
+                pendingRefresh = false
+                await loadGalleryPage(eventSlug, reset, { grid, emptyState, message, loadMoreButton })
+                reset = true
+            } while (pendingRefresh)
+        } finally {
+            activeLoad = null
+            reportRefresh = false
+            state.galleryLoading = false
+            loadMoreButton.disabled = false
+        }
+    })()
+    return activeLoad
+}
 
-    const emptyState =
-        document.getElementById(
-            'galleryEmpty'
-        )
-
-    const message =
-        document.getElementById(
-            'galleryMessage'
-        )
-
-    const loadMoreButton =
-        document.getElementById(
-            'btnLoadMore'
-        )
-
-    if (
-        !grid ||
-        !emptyState ||
-        !message ||
-        !loadMoreButton
-    ) {
-        return
+function validateGalleryPage(data, limit, offset) {
+    const items = data?.items
+    const pagination = data?.pagination
+    if (!Array.isArray(items) || items.length > limit ||
+        !items.every(item => typeof item?.id === 'string' && item.id.length === 36 &&
+            MEDIA_UUID.test(item.id) && typeof item.content_type === 'string' && item.content_type.trim()) ||
+        pagination?.limit !== limit || pagination.offset !== offset ||
+        typeof pagination.has_more !== 'boolean') {
+        throw new Error('Invalid gallery response')
     }
 
+    // The endpoint returns a full page and advances by the requested limit when more items exist.
+    const nextOffset = offset + limit
+    if (pagination.has_more
+        ? items.length !== limit || !Number.isSafeInteger(nextOffset) || pagination.next_offset !== nextOffset
+        : pagination.next_offset !== null) {
+        throw new Error('Invalid gallery pagination')
+    }
+}
+
+async function loadGalleryPage(eventSlug, reset, { grid, emptyState, message, loadMoreButton }) {
+    const limit = state.galleryPageSize
+    const offset = reset ? 0 : state.galleryOffset
     if (reset) {
         galleryLoadId += 1
         firstThumbnailStarted = perfStart()
         firstThumbnailMeasured = false
         firstThumbnailFramePending = false
         perfRecord('gallery_start', firstThumbnailStarted)
-        state.galleryOffset = 0
-        state.galleryHasMore = false
-        grid.innerHTML = ''
-        loadedItems = []
+        emptyState.style.display = 'none'
     }
-
-    state.galleryLoading = true
-    loadMoreButton.disabled = true
-    message.textContent =
-        'Se încarcă galeria...'
+    message.textContent = reset && reportRefresh ? 'Se actualizează galeria…' : 'Se încarcă galeria...'
 
     const listStarted = perfStart()
     let listMeasured = false
@@ -78,43 +109,39 @@ export async function loadGallery(
                         eventSlug
                     )
                 }/media?limit=${
-                    state.galleryPageSize
+                    limit
                 }&offset=${
-                    state.galleryOffset
+                    offset
                 }`)
             )
 
-        const data =
-            await response.json()
-        perfRecord('gallery_list_request', listStarted, response.ok ? 'ok' : 'http_error')
-        listMeasured = true
-
         if (!response.ok) {
-            throw new Error(
-                data.detail ||
-                data.error ||
-                'Nu am putut încărca galeria.'
-            )
+            perfRecord('gallery_list_request', listStarted, 'http_error')
+            listMeasured = true
+            throw new Error('Gallery request failed')
         }
 
-        const items =
-            Array.isArray(data.items)
-                ? data.items
-                : []
+        const data = await response.json()
+        if (pendingRefresh) {
+            perfRecord('gallery_list_request', listStarted, 'superseded')
+            return
+        }
+        validateGalleryPage(data, limit, offset)
+        const { items, pagination } = data
+        perfRecord('gallery_list_request', listStarted, 'ok')
+        listMeasured = true
 
-        renderGalleryItems(items, galleryLoadId)
-
-        state.galleryHasMore =
-            Boolean(
-                data.pagination?.has_more
-            )
-
-        state.galleryOffset =
-            data.pagination?.next_offset ??
-            (
-                state.galleryOffset +
-                items.length
-            )
+        const tiles = items.map(item => createGalleryItem(item, galleryLoadId))
+        if (reset) {
+            grid.innerHTML = ''
+            loadedItems = []
+            refreshFailed = false
+            updateRefreshButton()
+        }
+        loadedItems.push(...items)
+        tiles.forEach(tile => grid.appendChild(tile))
+        state.galleryHasMore = pagination.has_more
+        state.galleryOffset = pagination.next_offset ?? offset + items.length
 
         emptyState.style.display =
             grid.children.length === 0
@@ -126,41 +153,16 @@ export async function loadGallery(
                 ? 'block'
                 : 'none'
 
-        message.textContent = ''
+        message.textContent = reset && reportRefresh ? 'Galeria a fost actualizată.' : ''
 
-    } catch (err) {
+    } catch {
         if (!listMeasured) perfRecord('gallery_list_request', listStarted, 'error')
-        message.textContent =
-            'Nu am putut încărca galeria: ' +
-            err.message
-
-        loadMoreButton.style.display =
-            'none'
-
-    } finally {
-        state.galleryLoading = false
-        loadMoreButton.disabled = false
+        if (pendingRefresh) return
+        refreshFailed = true
+        updateRefreshButton()
+        message.textContent = 'Galeria nu a putut fi actualizată. Lista poate fi veche. Încearcă din nou.'
+        loadMoreButton.style.display = 'none'
     }
-}
-
-function renderGalleryItems(items, loadId) {
-    const grid =
-        document.getElementById(
-            'galleryGrid'
-        )
-
-    if (!grid) {
-        return
-    }
-
-    loadedItems.push(...items)
-    items.forEach(
-        item => {
-            grid.appendChild(
-                createGalleryItem(item, loadId)
-            )
-        }
-    )
 }
 
 function createGalleryItem(item, loadId) {

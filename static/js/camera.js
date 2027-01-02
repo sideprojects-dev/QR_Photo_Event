@@ -1,8 +1,9 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=8'
 import { isIOSCamera, startCanvasPreview } from './camera_canvas.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
 
 let cameraGeneration = 0
+let latestCameraStart = null
 let pendingStream = null
 let pendingFrame = null
 let removeResizeListener = null
@@ -208,7 +209,7 @@ export function renderCameraSelector() {
 }
 
 export async function selectCamera(deviceId) {
-    if (state.isRecording) {
+    if (state.isRecording || state.mediaRecorder || state.videoStarting) {
         document.getElementById('message').textContent =
             'Oprește înregistrarea înainte să schimbi camera.'
         return
@@ -223,6 +224,8 @@ export async function selectCamera(deviceId) {
 }
 
 export function stopCamera() {
+    state.photoCapture?.abort()
+    state.photoCapture = null
     const viewfinder = document.getElementById('viewfinder')
     stopCanvasPreview?.()
     stopCanvasPreview = null
@@ -258,14 +261,16 @@ export async function startCamera({ withAudio = false } = {}) {
     const started = perfStart()
     stopCamera()
     const generation = cameraGeneration
-
-    // Nu repornim camera în background.
-    if (document.hidden) {
-        perfRecord('camera_ready', started, 'background')
-        return
-    }
+    const request = { generation, pending: true, outcome: 'cancelled' }
+    latestCameraStart = request
 
     try {
+        // Nu repornim camera în background.
+        if (document.hidden) {
+            perfRecord('camera_ready', started, 'background')
+            return request
+        }
+
         const videoConstraints = {
             width: { ideal: 1920 },
             height: { ideal: 1080 },
@@ -291,7 +296,7 @@ export async function startCamera({ withAudio = false } = {}) {
         ) {
             stream.getTracks().forEach(track => track.stop())
             perfRecord('camera_ready', started, 'superseded')
-            return
+            return request
         }
 
         pendingStream = stream
@@ -324,7 +329,7 @@ export async function startCamera({ withAudio = false } = {}) {
         const hasFrame = await Promise.race([frameWait.promise, playback])
         if (generation !== cameraGeneration) {
             perfRecord('camera_ready', started, 'superseded')
-            return
+            return request
         }
         pendingFrame = null
         if (!hasFrame) throw new Error('Camera nu a trimis un cadru video.')
@@ -338,6 +343,7 @@ export async function startCamera({ withAudio = false } = {}) {
 
         state.stream = stream
         pendingStream = null
+        request.outcome = 'ready'
         if (settings.deviceId) state.selectedCameraId = settings.deviceId
         if (settings.facingMode) state.facingMode = settings.facingMode
         document.body.classList.add(useCanvas ? 'camera-canvas-ready' : 'camera-ready')
@@ -358,17 +364,38 @@ export async function startCamera({ withAudio = false } = {}) {
     } catch (err) {
         if (generation !== cameraGeneration) {
             perfRecord('camera_ready', started, 'superseded')
-            return
+            return request
         }
         perfRecord('camera_ready', started, 'error')
+        request.outcome = 'unavailable'
         stopCamera()
         document.getElementById('message').textContent =
             'Nu am putut accesa camera: ' + err.message
+    } finally {
+        request.pending = false
     }
+    return request
+}
+
+export function cameraStartOutcome(request) {
+    if (request !== latestCameraStart) return 'superseded'
+    if (request.outcome === 'unavailable') return 'unavailable'
+    return request.generation === cameraGeneration ? request.outcome : 'cancelled'
+}
+
+export function restoreCameraPreview() {
+    if (document.hidden || state.stream || state.capturedFile || state.selectedPhotos.length ||
+        state.photoCapture || state.videoStarting || state.isRecording || state.mediaRecorder ||
+        document.body.classList.contains('capture-ready') || document.body.classList.contains('uploading') ||
+        (latestCameraStart?.pending && latestCameraStart.generation === cameraGeneration)) {
+        return
+    }
+
+    return startCamera()
 }
 
 export async function flipCamera() {
-    if (state.isRecording) {
+    if (state.isRecording || state.mediaRecorder || state.videoStarting) {
         document.getElementById('message').textContent =
             'Oprește înregistrarea înainte să schimbi camera.'
         return

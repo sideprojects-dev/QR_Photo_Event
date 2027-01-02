@@ -1,15 +1,19 @@
 import io
 import os
 import unittest
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import Mock, patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from PIL import Image
+from starlette.datastructures import Headers
 
 from main import app
 from routers import media
 from guest_access import event_token
+from perf_monitor import PerfTrace
 
 
 TEST_ENV = {
@@ -20,6 +24,7 @@ TEST_ENV = {
     "GOOGLE_DRIVE_TOKEN_JSON": '{"token":"test-token"}',
     "QR_ACCESS_SECRET": "test-secret-with-at-least-32-characters",
 }
+MEDIA_ID = "eaa7df25-8f72-4561-ae47-05bb65a18cb8"
 
 
 class ImageUploadTests(unittest.TestCase):
@@ -56,10 +61,27 @@ class ImageUploadTests(unittest.TestCase):
         response = self.upload(buffer.getvalue(), "image/jpeg")
         self.assertEqual(response.status_code, 400)
 
+    def test_multi_picture_mpo_declared_as_jpeg_is_rejected(self):
+        with (
+            io.BytesIO() as data,
+            Image.new("RGB", (32, 24), "red") as first,
+            Image.new("RGB", (32, 24), "blue") as second,
+        ):
+            first.save(data, format="MPO", save_all=True, append_images=[second])
+            photo = data.getvalue()
+            data.seek(0)
+            with Image.open(data, formats=("JPEG",)) as image:
+                self.assertEqual(image.format, "MPO")
+                self.assertEqual(image.n_frames, 2)
+
+        response = self.upload(photo, "image/jpeg")
+        self.assertEqual(response.status_code, 400)
+
     def test_oversized_image_is_rejected_before_drive(self):
         with patch.object(media, "MAX_IMAGE_BYTES", 8):
             response = self.upload(b"123456789", "image/jpeg")
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "upload_bytes_limit")
 
     def test_valid_jpeg_reaches_storage(self):
         buffer = io.BytesIO()
@@ -78,7 +100,7 @@ class ImageUploadTests(unittest.TestCase):
             patch.object(media, "get_or_create_child_folder", return_value="variants-folder"),
             patch.object(media, "upload_bytes_to_drive", return_value="variant"),
             patch.object(media, "save_media_record", return_value={
-                "id": 1,
+                "id": MEDIA_ID,
                 "drive_file_id": "private-original-id",
                 "content_type": "image/jpeg",
             }),
@@ -91,7 +113,7 @@ class ImageUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["media"], {
-            "id": 1,
+            "id": MEDIA_ID,
             "content_type": "image/jpeg",
         })
         upload_original.assert_called_once()
@@ -106,7 +128,7 @@ class ImageVariantTests(unittest.TestCase):
         self.enterContext(patch.object(media, "get_supabase", return_value=object()))
         self.enterContext(patch.object(media, "get_event_by_slug", return_value={"id": 7, "folder_id": "event"}))
         self.drive = self.enterContext(patch.object(media, "get_drive_service"))
-        self.save = self.enterContext(patch.object(media, "save_media_record", return_value={"id": 1}))
+        self.save = self.enterContext(patch.object(media, "save_media_record", return_value={"id": MEDIA_ID}))
         self.url = f"/upload/demo?access={event_token(7)}"
 
     @staticmethod
@@ -152,7 +174,7 @@ class ImageVariantTests(unittest.TestCase):
             ("JPEG", (3072, 2048), "RGB", None, (600, 400), (1600, 1067)),
             ("JPEG", (1800, 1200), "RGB", 6, (400, 600), (1067, 1600)),
             ("PNG", (1200, 800), "RGB", 8, (400, 600), (800, 1200)),
-            ("PNG", (48, 64), "RGBA", None, (48, 64), (48, 64)),
+            ("PNG", (2000, 1000), "RGBA", None, (600, 300), (1600, 800)),
             ("WEBP", (900, 1800), "RGB", None, (300, 600), (800, 1600)),
         ]
         for fmt, size, mode, orientation, thumb_size, preview_size in cases:
@@ -198,13 +220,181 @@ class ImageVariantTests(unittest.TestCase):
                     self.drive.assert_not_called()
                     self.save.assert_not_called()
 
-    def test_pillow_pixel_warning_is_rejected_before_storage(self):
+    def test_pillow_pixel_warning_and_error_are_rejected_before_storage(self):
         photo = self.make_photo("PNG", (20, 20))
-        with patch.object(Image, "MAX_IMAGE_PIXELS", 300):
-            response = self.client.post(self.url, files={"file": ("photo.png", photo, "image/png")})
-        self.assertEqual(response.status_code, 400)
+        for pillow_limit in (300, 150):  # Warning, then error at more than twice the limit.
+            with self.subTest(pillow_limit=pillow_limit), patch.object(Image, "MAX_IMAGE_PIXELS", pillow_limit):
+                response = self.client.post(
+                    self.url, files={"file": ("photo.png", photo, "image/png")}
+                )
+                self.assertEqual(response.status_code, 400)
         self.drive.assert_not_called()
         self.save.assert_not_called()
+
+    def test_all_formats_accept_at_limit_and_reject_above_before_load(self):
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            for width, status in ((19, 200), (20, 200), (21, 413)):
+                with self.subTest(fmt=fmt, width=width):
+                    image_bytes = self.make_photo(fmt, (width, 20))
+                    with (
+                        patch.dict(media.MAX_IMAGE_PIXELS, {fmt: 400}),
+                        patch.object(media, "upload_file_to_drive", return_value="original") as original,
+                        patch.object(media, "upload_bytes_to_drive", return_value="variant"),
+                        patch.object(media, "get_or_create_child_folder", return_value="variants"),
+                        patch.object(Image, "open", wraps=Image.open) as open_image,
+                        patch.object(media, "_encode_image_variant", wraps=media._encode_image_variant) as encode,
+                    ):
+                        response = self.client.post(
+                            self.url, files={"file": ("photo", image_bytes, f"image/{fmt.lower()}")}
+                        )
+                    self.assertEqual(response.status_code, status)
+                    if status == 413:
+                        self.assertEqual(response.headers["X-Upload-Error"], "image_resolution_limit")
+                    self.assertEqual(original.call_count, int(status == 200))
+                    self.assertEqual(encode.call_count, 2 if status == 200 else 0)
+                    # The WebP canvas must be checked before invoking the native decoder.
+                    self.assertEqual(open_image.call_count, int(fmt != "WEBP" or status == 200))
+
+    def test_high_resolution_small_png_is_rejected_before_decoding(self):
+        photo = self.make_photo("PNG", (5001, 5000), mode="1")
+        self.assertLess(len(photo), 256 * 1024)
+        with patch("PIL.PngImagePlugin.PngImageFile.load") as decode:
+            response = self.client.post(self.url, files={"file": ("photo.png", photo, "image/png")})
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "image_resolution_limit")
+        decode.assert_not_called()
+        self.drive.assert_not_called()
+
+    def test_jpeg_decode_budget_accounts_for_chroma_sampling_and_draft(self):
+        for sampling, expected in ((2, 200), (0, 413)):
+            with self.subTest(sampling=sampling):
+                # The two encodings have identical dimensions. 4:4:4 uses
+                # about twice the coefficient storage of 4:2:0.
+                with Image.new("RGB", (192, 128)) as image, io.BytesIO() as data:
+                    image.save(data, format="JPEG", progressive=True, subsampling=sampling)
+                    photo = data.getvalue()
+                with (
+                    patch.object(media, "MAX_JPEG_DECODE_BYTES", 180_000),
+                    patch.object(media, "upload_file_to_drive", return_value="original") as original,
+                    patch.object(media, "get_or_create_child_folder", return_value="variants"),
+                    patch.object(media, "upload_bytes_to_drive", return_value="variant"),
+                ):
+                    response = self.client.post(
+                        self.url, files={"file": ("photo.jpg", photo, "image/jpeg")}
+                    )
+                self.assertEqual(response.status_code, expected)
+                if expected == 413:
+                    self.assertEqual(response.headers["X-Upload-Error"], "jpeg_processing_limit")
+                self.assertEqual(original.call_count, int(expected == 200))
+
+    def test_each_variant_generation_can_fail_without_losing_the_original(self):
+        photo = self.make_photo("JPEG", (40, 30))
+        for failed_quality in (media.THUMBNAIL_JPEG_QUALITY, media.PREVIEW_JPEG_QUALITY):
+            with self.subTest(failed_quality=failed_quality):
+                source_image = []
+
+                def encode(image, size, quality, box):
+                    source_image.append(image)
+                    if quality == failed_quality:
+                        raise RuntimeError("Simulated encoding failure")
+                    return b"variant"
+
+                def store_original(**kwargs):
+                    self.assertEqual(kwargs["file"].file.read(), photo)
+                    with self.assertRaises(ValueError):
+                        source_image[0].getpixel((0, 0))
+                    return "original"
+
+                with (
+                    patch.object(media, "_encode_image_variant", side_effect=encode),
+                    patch.object(media, "upload_file_to_drive", side_effect=store_original) as original,
+                    patch.object(media, "get_or_create_child_folder", return_value="variants"),
+                    patch.object(media, "upload_bytes_to_drive", return_value="variant") as upload,
+                    self.assertLogs("routers.media", "WARNING"),
+                ):
+                    response = self.client.post(self.url, files={"file": ("photo", photo, "image/jpeg")})
+
+                self.assertEqual(response.status_code, 200)
+                original.assert_called_once()
+                upload.assert_called_once()
+                self.assertIs(source_image[0], source_image[1])
+                ids = self.save.call_args.kwargs
+                self.assertEqual(ids["thumbnail_drive_file_id"],
+                                 None if failed_quality == media.THUMBNAIL_JPEG_QUALITY else "variant")
+                self.assertEqual(ids["preview_drive_file_id"],
+                                 None if failed_quality == media.PREVIEW_JPEG_QUALITY else "variant")
+                self.drive.return_value.files.return_value.delete.assert_not_called()
+
+    def test_decode_exception_closes_image_rewinds_source_and_releases_slot(self):
+        photo = self.make_photo("PNG", (40, 30))
+        image = Mock(size=(40, 30))
+        image.load.side_effect = OSError("Decode failed")
+        with io.BytesIO(photo) as source:
+            upload = UploadFile(source, headers=Headers({"content-type": "image/png"}))
+
+            def open_image_for_decode(reader, **kwargs):
+                reader.read(10)
+                return image
+
+            with patch.object(Image, "open", side_effect=open_image_for_decode) as open_image:
+                with self.assertRaises(HTTPException) as error:
+                    media._process_uploaded_image(upload, len(photo), PerfTrace("test"))
+            self.assertEqual(error.exception.status_code, 400)
+            image.close.assert_called_once()
+            self.assertEqual(open_image.call_count, 1)
+            self.assertEqual(source.tell(), 0)
+
+            thumbnail, preview = media._process_uploaded_image(upload, len(photo), PerfTrace("test"))
+            self.assertTrue(thumbnail)
+            self.assertTrue(preview)
+            self.assertEqual(source.read(), photo)
+
+    def test_busy_slot_rejects_other_photos_and_does_not_block_video_or_drive(self):
+        photo = self.make_photo("JPEG", (40, 30))
+        video = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2"
+        preparing, allow_decode, uploading, allow_drive = (Event() for _ in range(4))
+        prepare_image = media._prepare_uploaded_image
+
+        def prepare(file, *args):
+            if file.filename == "first.jpg":
+                preparing.set()
+                self.assertTrue(allow_decode.wait(timeout=5))
+            return prepare_image(file, *args)
+
+        def store_original(*, file, **kwargs):
+            if file.filename == "first.jpg":
+                uploading.set()
+                self.assertTrue(allow_drive.wait(timeout=5))
+            return "original"
+
+        with (
+            patch.object(media, "_prepare_uploaded_image", side_effect=prepare) as prepare_call,
+            patch.object(media, "upload_file_to_drive", side_effect=store_original),
+            patch.object(media, "get_or_create_child_folder", return_value="variants"),
+            patch.object(media, "upload_bytes_to_drive", return_value="variant"),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first = pool.submit(self.client.post, self.url, files={"file": ("first.jpg", photo, "image/jpeg")})
+            try:
+                self.assertTrue(preparing.wait(timeout=5))
+                busy = self.client.post(self.url, files={"file": ("second.jpg", photo, "image/jpeg")})
+                self.assertEqual(busy.status_code, 429)
+                self.assertEqual(busy.headers["Retry-After"], "2")
+                self.assertEqual(prepare_call.call_count, 1)
+                self.assertEqual(
+                    self.client.post(self.url, files={"file": ("video.mp4", video, "video/mp4")}).status_code,
+                    200,
+                )
+                allow_decode.set()
+                self.assertTrue(uploading.wait(timeout=5))
+                self.assertEqual(
+                    self.client.post(self.url, files={"file": ("second.jpg", photo, "image/jpeg")}).status_code,
+                    200,
+                )
+            finally:
+                allow_decode.set()
+                allow_drive.set()
+            self.assertEqual(first.result(timeout=5).status_code, 200)
 
 
 if __name__ == "__main__":

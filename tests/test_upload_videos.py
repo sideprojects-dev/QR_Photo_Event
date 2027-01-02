@@ -31,7 +31,7 @@ class VideoUploadTests(unittest.TestCase):
             ),
             patch.object(media, "get_drive_service", return_value=object()) as drive_service,
             patch.object(media, "upload_file_to_drive", return_value="original") as upload_original,
-            patch.object(media, "save_media_record", return_value={"id": 1}),
+            patch.object(media, "save_media_record", return_value={"id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8"}),
             TestClient(app) as client,
         ):
             response = client.post(
@@ -62,6 +62,7 @@ class VideoUploadTests(unittest.TestCase):
         with patch.object(media, "MAX_VIDEO_BYTES", 8):
             response, drive_calls, _ = self.upload(b"123456789", "video/mp4")
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "upload_bytes_limit")
         self.assertEqual(drive_calls, 0)
 
     def test_mp4_header_reaches_storage_with_canonical_extension(self):

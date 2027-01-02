@@ -1,8 +1,15 @@
-import { state } from './state.js?v=6'
-import { stopCamera } from './camera.js?v=16'
+import { state } from './state.js?v=8'
+import { stopCamera } from './camera.js?v=19'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
+import { updateSendButton } from './upload_cooldown.js?v=1'
 
 export async function takePhoto() {
+    if (state.photoCapture || state.videoStarting || state.isRecording || state.mediaRecorder ||
+        state.capturedFile || state.selectedPhotos.length ||
+        document.body.classList.contains('uploading')) {
+        return
+    }
+
     const currentVideoTrack = state.stream?.getVideoTracks()[0]
 
     if (!currentVideoTrack) {
@@ -11,105 +18,47 @@ export async function takePhoto() {
         return
     }
 
-    // Reținem camera folosită chiar dacă stream-ul este oprit ulterior.
-    const shouldMirror =
-        state.facingMode === 'user'
-
-    // Pentru camera frontală folosim întotdeauna cadrul din stream-ul
-    // care alimentează preview-ul. Unele versiuni iOS/Safari întorc
-    // ImageCapture/high-resolution deja oglindit, altele nu. Dacă am
-    // oglindi acel blob din nou, rezultatul ar diferi între dispozitive.
-    //
-    // Cadrul video brut este predictibil: preview-ul este oglindit prin CSS,
-    // iar aici îl oglindim exact o singură dată în canvas, astfel încât poza
-    // salvată să arate la fel ca preview-ul selfie.
-    if (shouldMirror) {
-        try {
-            const frontCameraBlob =
-                await takePhotoFromVideoFrame(
-                    document.getElementById(
-                        'viewfinder'
-                    ),
-                    true
-                )
-
-            setCapturedPhoto(
-                frontCameraBlob
-            )
-        } catch (err) {
-            document.getElementById(
-                'message'
-            ).textContent = err.message
-        } finally {
-            stopCamera()
-        }
-
-        return
-    }
-
-    // Pentru camera din spate păstrăm captură high-resolution / ImageCapture.
+    const capture = new AbortController()
+    state.photoCapture = capture
     try {
-        const imageCaptureBlob =
-            await takePhotoWithImageCapture(
-                currentVideoTrack
-            )
-
-        if (imageCaptureBlob) {
-            setCapturedPhoto(
-                imageCaptureBlob
-            )
-
-            stopCamera()
-            return
-        }
-    } catch (err) {
-        console.warn(
-            'ImageCapture a eșuat. Încercăm stream foto high-resolution:',
-            err
-        )
-    }
-
-    try {
-        const highResolutionBlob =
-            await takeHighResolutionPhoto(
-                false
-            )
-
-        if (highResolutionBlob) {
-            setCapturedPhoto(
-                highResolutionBlob
-            )
-
-            stopCamera()
-            return
-        }
-    } catch (err) {
-        console.warn(
-            'Captura high-resolution a eșuat. Folosim fallback:',
-            err
-        )
-    }
-
-    try {
-        const fallbackBlob =
-            await takePhotoFromVideoFrame(
-                document.getElementById(
-                    'viewfinder'
-                ),
-                false
-            )
-
-        setCapturedPhoto(fallbackBlob)
-    } catch (err) {
-        document.getElementById(
-            'message'
-        ).textContent = err.message
-    } finally {
+        const blob = await capturePhoto(currentVideoTrack, capture.signal)
+        if (capture.signal.aborted || state.capturedFile || state.selectedPhotos.length) return
+        setCapturedPhoto(blob)
         stopCamera()
+    } catch (err) {
+        if (!capture.signal.aborted) {
+            document.getElementById('message').textContent = err.message
+        }
+    } finally {
+        if (state.photoCapture === capture) state.photoCapture = null
     }
 }
 
-async function takePhotoWithImageCapture(videoTrack) {
+async function capturePhoto(videoTrack, signal) {
+    const viewfinder = document.getElementById('viewfinder')
+    // The front preview and the saved selfie are each mirrored once.
+    if (state.facingMode === 'user') return takePhotoFromVideoFrame(viewfinder, true)
+
+    try {
+        const blob = await takePhotoWithImageCapture(videoTrack, signal)
+        if (blob) return blob
+    } catch (err) {
+        signal.throwIfAborted()
+        console.warn('ImageCapture a eșuat. Încercăm stream foto high-resolution:', err)
+    }
+
+    try {
+        signal.throwIfAborted()
+        const blob = await takeHighResolutionPhoto(signal)
+        if (blob) return blob
+    } catch (err) {
+        signal.throwIfAborted()
+        console.warn('Captura high-resolution a eșuat. Folosim fallback:', err)
+    }
+    return takePhotoFromVideoFrame(viewfinder, false)
+}
+
+async function takePhotoWithImageCapture(videoTrack, signal) {
     if (!('ImageCapture' in window)) {
         return null
     }
@@ -142,14 +91,13 @@ async function takePhotoWithImageCapture(videoTrack) {
         )
     }
 
+    signal.throwIfAborted()
     return imageCapture.takePhoto(
         photoSettings
     )
 }
 
-async function takeHighResolutionPhoto(
-    shouldMirror
-) {
+async function takeHighResolutionPhoto(signal) {
     const videoConstraints = {
         width: { ideal: 4032 },
         height: { ideal: 3024 }
@@ -171,7 +119,15 @@ async function takeHighResolutionPhoto(
             audio: false
         })
 
+    let stopped = false
+    const stopPhotoStream = () => {
+        if (stopped) return
+        stopped = true
+        photoStream.getTracks().forEach(track => track.stop())
+    }
     try {
+        signal.throwIfAborted()
+        signal.addEventListener('abort', stopPhotoStream, { once: true })
         const tempVideo =
             document.createElement('video')
 
@@ -182,11 +138,13 @@ async function takeHighResolutionPhoto(
         tempVideo.muted = true
 
         await tempVideo.play()
+        signal.throwIfAborted()
         await waitForVideoReady(tempVideo)
 
         // Lăsăm câteva cadre pentru auto-expunere / white balance.
         // Unele telefoane livrează primul cadru high-resolution puțin mai întunecat.
         await waitForCameraExposure(tempVideo)
+        signal.throwIfAborted()
 
         const canvas =
             document.createElement('canvas')
@@ -200,7 +158,7 @@ async function takeHighResolutionPhoto(
         drawVideoFrameToCanvas(
             tempVideo,
             canvas,
-            shouldMirror
+            false
         )
 
         return canvasToBlob(
@@ -209,9 +167,8 @@ async function takeHighResolutionPhoto(
             0.95
         )
     } finally {
-        photoStream
-            .getTracks()
-            .forEach(track => track.stop())
+        signal.removeEventListener('abort', stopPhotoStream)
+        stopPhotoStream()
     }
 }
 
@@ -396,6 +353,7 @@ export function showPhotoPreview(blob) {
     document.body.classList.add(
         'capture-ready'
     )
+    updateSendButton()
 
     document.getElementById(
         'message'

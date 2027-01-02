@@ -41,10 +41,67 @@ Pe Render, limitele pot fi
 configurate prin `UPLOAD_MAX_ACTIVE`, `UPLOADS_PER_MINUTE` și `UPLOAD_BURST`
 (numere întregi pozitive). Cererile care depășesc limita primesc HTTP 429 și
 `Retry-After`; invitații pot reîncerca manual, fără retransmitere automată.
+La HTTP 429, interfața suspendă lotul și permite continuarea manuală după
+termenul din `Retry-After`. Serverul indică 2 secunde când capacitatea este
+ocupată sau timpul de refacere a cotei, în secunde, pentru limitarea de ritm.
+Interfața acceptă și o dată HTTP standard. Dacă antetul lipsește ori este
+invalid, așteptarea este de 2 secunde. Un termen expirat permite continuarea
+imediată. Fișierele confirmate sunt excluse la continuarea lotului.
 Limitele sunt globale pentru fiecare proces, fără identificare după IP sau
 codul QR, astfel încât invitații de pe aceeași rețea nu împart o cotă personală.
 Cu mai multe procese sau instanțe, fiecare aplică propriile limite; pentru o
 cotă comună ar fi necesar un coordonator extern.
+
+Serverul verifică rezoluția fotografiei înainte de decodarea completă. Limitele
+sunt 50 MP pentru JPEG, 25 MP pentru PNG și 13 MP pentru WebP. Pentru JPEG se
+aplică și un buget de 200 MiB pentru coeficienții decodorului și bufferul de
+pixeli. Pragurile sunt conservatoare. Unele JPEG-uri 4:4:4 sau CMYK și unele
+imagini de rezoluție mare pot primi HTTP 413 chiar dacă fișierul comprimat este
+mic.
+Răspunsurile 413 identifică motivul în antetul `X-Upload-Error`.
+`upload_bytes_limit` indică limita fișierului sau a cererii.
+`image_resolution_limit` indică limita de pixeli a formatului.
+`jpeg_processing_limit` indică bugetul estimat al decodorului JPEG.
+Răspunsul păstrează corpul existent.
+
+Fiecare proces admite o singură procesare de imagine simultan. Dacă aceasta
+este ocupată, o altă fotografie primește HTTP 429 cu `Retry-After: 2` și poate
+fi retrimisă manual. Originalul este transmis către Drive cu aceiași octeți.
+Miniatura și previzualizarea sunt generate și încărcate ca variante opționale.
+Imaginea Docker setează `MALLOC_MMAP_THRESHOLD_=131072` la pornirea procesului.
+Acest prag fix ajută glibc să returneze sistemului bufferele mari după fiecare
+procesare, inclusiv când cererile succesive folosesc thread-uri diferite.
+La 512 MiB, folosește un singur worker Uvicorn. Comanda din Dockerfile pornește
+Uvicorn fără `--workers`, deci numărul efectiv este `WEB_CONCURRENCY` dacă
+variabila există în mediul de rulare, cu valoarea implicită 1. Verifică
+`WEB_CONCURRENCY` și eventualele suprascrieri ale comenzii înainte de deploy.
+
+Serverul verifică formatul efectiv detectat de Pillow. Un fișier MPO declarat
+`image/jpeg` primește HTTP 400. La imaginile animate, verificarea se limitează
+la cadrul decodat pentru variante. Pentru PNG se aplică verificările făcute
+de Pillow la deschidere și decodare. Variantele JPEG sunt RGB, iar originalul
+își păstrează transparența.
+
+Dacă salvarea rămâne neconfirmată, fișierul rămâne disponibil pe pagina
+evenimentului. Folosește **Actualizează galeria** înainte de a reîncerca.
+Refresh-ul cerut în timpul unei listări se execută după cererea activă.
+Actualizarea afișează starea listei și păstrează posibilitatea de verificare
+până la confirmarea sau eliminarea explicită a fișierului. Confirmarea
+uploadului cere un `media.id` în forma UUID canonică pe care Supabase o
+returnează pentru coloana PostgreSQL `public.media.id`.
+
+Benchmarkul folosește imagini sintetice și înlocuiește apelurile către
+Supabase și Drive. Pentru a-l rula în Linux cu limita de memorie folosită la
+validare, construiește imaginea din repository și rulează:
+
+```text
+docker build -t qr-photo-bench .
+docker run --rm --network none --memory 512m --memory-swap 512m --cpus 1 qr-photo-bench python benchmarks/image_upload_memory.py
+```
+
+Măsurătorile JSON conțin RSS de bază și RSS maxim pentru fiecare proces Linux,
+timpii etapelor de procesare și codurile HTTP. Poți alege cazuri cu `--cases`,
+numărul cererilor simultane cu `--workers` și repetările cu `--rounds`.
 
 ## Măsurători de performanță (H7.1)
 

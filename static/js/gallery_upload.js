@@ -1,6 +1,8 @@
-import { state } from './state.js?v=6'
-import { startCamera, stopCamera } from './camera.js?v=16'
-import { showVideoPreview } from './video.js?v=15'
+import { state } from './state.js?v=8'
+import { startCamera, stopCamera } from './camera.js?v=19'
+import { showVideoPreview } from './video.js?v=18'
+import { setGalleryRecovery } from './gallery.js?v=12'
+import { updateSendButton } from './upload_cooldown.js?v=1'
 import {
     createSelectionPreviewUrl,
     revokeSelectionPreviewUrl,
@@ -78,7 +80,7 @@ export function validateGalleryFile(file) {
 
 export function openGalleryPicker() {
     if (
-        state.isRecording ||
+        state.isRecording || state.mediaRecorder || state.videoStarting ||
         state.capturedFile ||
         state.selectedPhotos.length ||
         document.body.classList.contains('uploading')
@@ -98,7 +100,7 @@ export function handleGalleryFileChange(event) {
 
     if (
         files.length === 0 ||
-        state.isRecording ||
+        state.isRecording || state.mediaRecorder || state.videoStarting ||
         state.capturedFile ||
         state.selectedPhotos.length ||
         document.body.classList.contains('uploading')
@@ -164,6 +166,7 @@ export function handleGalleryFileChange(event) {
     document.body.classList.add('capture-ready', 'photo-selection-ready')
     document.getElementById('btnRetake').textContent = 'Anulează selecția'
     renderSelectedPhotos()
+    updateSendButton()
     showSelectionMessage(rejected.length
         ? `Au fost respinse ${rejected.length} fișiere: ${rejected.join(' ')}`
         : accepted.length === 1
@@ -186,6 +189,7 @@ export function updateSelectedPhotoStatus(photo) {
         uploading: `Se transmite: ${photo.progress}%`,
         processing: 'Fișier trimis. Se procesează...',
         success: 'Încărcată cu succes',
+        uncertain: photo.error,
         error: `Eroare: ${photo.error}`
     }
     elements.status.textContent = labels[photo.status]
@@ -297,6 +301,7 @@ export function markSelectedPhotoUploaded(photo) {
     if (enlargedPhotoId === photo.id) closeSelectedPhotoPreview()
     revokeSelectionPreviewUrl(photo.previewUrl)
     photo.previewUrl = null
+    setGalleryRecovery(photo.file, false)
     photo.file = null
     photo.status = 'success'
     photo.progress = 100
@@ -306,13 +311,12 @@ export function markSelectedPhotoUploaded(photo) {
 export function clearSelectedPhotos() {
     closeSelectedPhotoPreview()
     clearSelectionPreviewUrls()
+    for (const photo of state.selectedPhotos) setGalleryRecovery(photo.file, false)
     state.selectedPhotos = []
     document.getElementById('photoSelectionGrid').replaceChildren()
     document.getElementById('photoSelection').hidden = true
     document.body.classList.remove('photo-selection-ready', 'capture-ready')
-    const sendButton = document.getElementById('btnSend')
-    sendButton.textContent = 'Trimite'
-    sendButton.disabled = false
+    updateSendButton()
     document.getElementById('btnRetake').textContent = 'Refă'
     document.getElementById('uploadProgress').hidden = true
 }
@@ -322,13 +326,12 @@ export async function removeSelectedPhoto(id) {
     const index = state.selectedPhotos.findIndex(photo => photo.id === id)
     if (index < 0) return
     const [photo] = state.selectedPhotos.splice(index, 1)
+    setGalleryRecovery(photo.file, false)
     if (enlargedPhotoId === photo.id) closeSelectedPhotoPreview()
     revokeSelectionPreviewUrl(photo.previewUrl)
     if (state.selectedPhotos.length) {
         renderSelectedPhotos()
-        document.getElementById('btnSend').disabled = !state.selectedPhotos.some(
-            item => item.file && item.status !== 'success'
-        )
+        updateSendButton()
     } else {
         clearSelectedPhotos()
         showSelectionMessage('')

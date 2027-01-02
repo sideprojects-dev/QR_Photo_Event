@@ -44,6 +44,7 @@ test('XHR timings separate upload transfer from server response', async () => {
     const originalInfo = console.info
     const messages = []
     const classes = new Set()
+    let responseStatus = 429
     const elements = Object.fromEntries([
         'message', 'btnSend', 'btnRetake', 'btnUploadFromGallery',
         'uploadProgress', 'uploadProgressBar', 'uploadProgressPercent',
@@ -66,16 +67,17 @@ test('XHR timings separate upload transfer from server response', async () => {
         globalThis.XMLHttpRequest = class {
             upload = {}
             open() {}
+            getResponseHeader() { return '0' }
             send() {
                 queueMicrotask(() => {
                     this.upload.onload()
-                    this.status = 429
+                    this.status = responseStatus
                     this.responseText = '{}'
                     this.onload()
                 })
             }
         }
-        const { state } = await import('../static/js/state.js?v=6')
+        const { state } = await import('../static/js/state.js?v=8')
         const { sendFile } = await import('../static/js/upload.js?test=metrics')
         state.selectedPhotos = []
         state.capturedFile = new File(['photo'], 'private-photo.jpg', { type: 'image/jpeg' })
@@ -92,8 +94,16 @@ test('XHR timings separate upload transfer from server response', async () => {
         assert.ok(!JSON.stringify(measured).includes('private-access'))
         assert.ok(!JSON.stringify(measured).includes('private-photo.jpg'))
         assert.equal(state.capturedFile.name, 'private-photo.jpg')
+
+        messages.length = 0
+        responseStatus = 200
+        await sendFile()
+        assert.deepEqual(messages.map(([, data]) => JSON.parse(data).outcome), [
+            'ok', 'uncertain', 'uncertain'
+        ])
+        assert.equal(state.capturedFile.name, 'private-photo.jpg')
     } finally {
-        const { state } = await import('../static/js/state.js?v=6')
+        const { state } = await import('../static/js/state.js?v=8')
         state.capturedFile = null
         globalThis.window = originalWindow
         globalThis.document = originalDocument

@@ -1,14 +1,16 @@
 import io as io_module
 import logging
 import os
+import re
 import uuid
 import warnings
-from contextlib import nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime
+from threading import BoundedSemaphore
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Request
 from fastapi.responses import StreamingResponse, Response
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, WebPImagePlugin
 
 from deps import get_supabase, is_definitive_insert_rejection
 from perf_monitor import PerfTrace
@@ -21,11 +23,16 @@ from google_drive import (
     upload_bytes_to_drive,
     upload_file_to_drive
 )
-from upload_limits import MAX_IMAGE_BYTES, MAX_VIDEO_BYTES
+from upload_limits import (
+    MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_JPEG_DECODE_BYTES, MAX_VIDEO_BYTES,
+    UPLOAD_BYTES_LIMIT, UPLOAD_ERROR_HEADER,
+)
 
 router = APIRouter(tags=["media"])
 logger = logging.getLogger(__name__)
 STREAM_CHUNK_BYTES = 1024 * 1024
+image_processing_slot = BoundedSemaphore(1)
+MEDIA_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 THUMBNAIL_FOLDER_NAME = "_thumbnails"
 PREVIEW_FOLDER_NAME = "_previews"
@@ -101,9 +108,10 @@ def save_media_record(
 
 
 def valid_saved_media(record, event_id, drive_file_id: str) -> bool:
+    media_id = record.get("id") if isinstance(record, dict) else None
     return (
-        isinstance(record, dict)
-        and bool(record.get("id"))
+        isinstance(media_id, str)
+        and MEDIA_UUID.fullmatch(media_id) is not None
         and str(record.get("event_id")) == str(event_id)
         and record.get("drive_file_id") == drive_file_id
     )
@@ -261,59 +269,151 @@ def get_accessible_media(supabase, media_id: str, access: str | None, trace=None
     return record
 
 
-def create_image_variant(
-    file_bytes: bytes,
-    max_size: tuple[int, int],
-    quality: int
-) -> bytes:
-    input_buffer = io_module.BytesIO(file_bytes)
-
-    with Image.open(input_buffer) as image:
-        image = ImageOps.exif_transpose(image)
-
-        image.thumbnail(
-            max_size,
-            Image.Resampling.LANCZOS
-        )
-
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-
-        output_buffer = io_module.BytesIO()
-
-        image.save(
-            output_buffer,
-            format="JPEG",
-            quality=quality,
-            optimize=True
-        )
-
-        return output_buffer.getvalue()
+def _variant_size(source_size, max_size):
+    width, height = source_size
+    scale = min(1, max_size[0] / width, max_size[1] / height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def create_image_thumbnail(file_bytes: bytes) -> bytes:
-    return create_image_variant(
-        file_bytes=file_bytes,
-        max_size=THUMBNAIL_MAX_SIZE,
-        quality=THUMBNAIL_JPEG_QUALITY
-    )
+def _encode_image_variant(image, size, quality, box=None):
+    with closing(image.resize(size, Image.Resampling.LANCZOS, box=box, reducing_gap=2)) as resized:
+        # Both variant bounds are square. Applying EXIF here avoids a
+        # full-size copy while keeping the same display orientation.
+        ImageOps.exif_transpose(resized, in_place=True)
+        converted = closing(resized.convert("RGB")) if resized.mode != "RGB" else nullcontext(resized)
+        with converted as rgb_image, io_module.BytesIO() as output:
+            rgb_image.save(output, format="JPEG", quality=quality, optimize=True)
+            return output.getvalue()
 
 
 def create_image_preview(file_bytes: bytes) -> bytes:
-    return create_image_variant(
-        file_bytes=file_bytes,
-        max_size=PREVIEW_MAX_SIZE,
-        quality=PREVIEW_JPEG_QUALITY
-    )
+    with io_module.BytesIO(file_bytes) as source, closing(Image.open(source)) as image:
+        return _encode_image_variant(
+            image, _variant_size(image.size, PREVIEW_MAX_SIZE), PREVIEW_JPEG_QUALITY
+        )
 
 
-def validate_image_content(file_bytes: bytes, content_type: str) -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", Image.DecompressionBombWarning)
-        with Image.open(io_module.BytesIO(file_bytes)) as image:
-            if image.format != IMAGE_FORMAT_BY_MIME[content_type]:
-                raise ValueError("Image format does not match the declared MIME type")
+class _ImageInput:
+    """Expose the upload stream without transferring ownership to Pillow."""
+
+    def __init__(self, source):
+        self.read = source.read
+        self.seek = source.seek
+        self.tell = source.tell
+
+    def close(self):
+        pass
+
+
+def _check_image_size(size, image_format):
+    width, height = size
+    if width * height > MAX_IMAGE_PIXELS[image_format]:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Rezoluția fotografiei depășește limita pentru formatul {image_format}.",
+            headers={UPLOAD_ERROR_HEADER: "image_resolution_limit"},
+        )
+
+
+def _jpeg_decode_box(image, preview_size):
+    # libjpeg can keep coefficients for every component of a progressive or
+    # multi-scan JPEG. Count padded MCU blocks even when draft reduces output.
+    sampling = [(horizontal, vertical) for _, horizontal, vertical, _ in image.layer]
+    if not sampling or any(not (1 <= h <= 4 and 1 <= v <= 4) for h, v in sampling):
+        raise ValueError("Invalid JPEG component sampling")
+    mcu_width = 8 * max(h for h, _ in sampling)
+    mcu_height = 8 * max(v for _, v in sampling)
+    mcu_columns = (image.width + mcu_width - 1) // mcu_width
+    mcu_rows = (image.height + mcu_height - 1) // mcu_height
+    coefficient_bytes = mcu_columns * mcu_rows * sum(h * v for h, v in sampling) * 64 * 2
+    draft = image.draft(image.mode, preview_size)
+    if coefficient_bytes + 4 * image.width * image.height > MAX_JPEG_DECODE_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Rezoluția JPEG depășește bugetul de procesare.",
+            headers={UPLOAD_ERROR_HEADER: "jpeg_processing_limit"},
+        )
+    return draft[1] if draft else None
+
+
+def _optional_image_variant(image, size, quality, box, trace, phase):
+    try:
+        with trace.step(phase):
+            return _encode_image_variant(image, size, quality, box)
+    except Exception as exc:
+        logger.warning("photo_variant_failed phase=%s error=%s", phase, type(exc).__name__)
+        return None
+
+
+def _prepare_uploaded_image(file, file_size, trace):
+    image_format = IMAGE_FORMAT_BY_MIME[file.content_type]
+    source = _ImageInput(file.file)
+    with trace.step("image_read"):
+        if file_size is None:
+            raise ValueError("Could not determine image size")
+        if file_size > MAX_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=413, detail="Image exceeds the 25 MB limit.",
+                headers={UPLOAD_ERROR_HEADER: UPLOAD_BYTES_LIMIT},
+            )
+        if image_format == "WEBP":
+            # Pillow's WebP plugin allocates native canvases during open().
+            # Use its header reader to enforce the lower upload limit first.
+            header = source.read(30)
+            source.seek(0)
+            if header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+                raise ValueError("Invalid WebP header")
+            size = WebPImagePlugin._get_size(header)
+            if size is None:
+                raise ValueError("Invalid WebP dimensions")
+            _check_image_size(size, image_format)
+
+    with ExitStack() as resources:
+        with warnings.catch_warnings(), trace.step("image_decode_validate"):
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = resources.enter_context(closing(Image.open(source, formats=(image_format,))))
+            if image.format != image_format:
+                # The JPEG plugin can return an MPO object after inspecting its metadata.
+                raise ValueError("Detected image format does not match the declared content type")
+            _check_image_size(image.size, image_format)
+            thumb_size = _variant_size(image.size, THUMBNAIL_MAX_SIZE)
+            preview_size = _variant_size(image.size, PREVIEW_MAX_SIZE)
+            box = _jpeg_decode_box(image, preview_size) if image_format == "JPEG" else None
             image.load()
+
+        return (
+            _optional_image_variant(
+                image, thumb_size, THUMBNAIL_JPEG_QUALITY, box, trace, "thumbnail_generate"
+            ),
+            _optional_image_variant(
+                image, preview_size, PREVIEW_JPEG_QUALITY, box, trace, "preview_generate"
+            ),
+        )
+
+
+def _process_uploaded_image(file, file_size, trace):
+    if not image_processing_slot.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="Momentan sunt multe fotografii în procesare. Încearcă din nou peste câteva secunde.",
+            headers={"Retry-After": "2", "Cache-Control": "no-store"},
+        )
+    headers = None
+    try:
+        return _prepare_uploaded_image(file, file_size, trace)
+    except HTTPException as exc:
+        status, detail, headers = exc.status_code, exc.detail, exc.headers
+    except MemoryError:
+        status, detail = 503, "Procesarea fotografiei nu este disponibilă momentan."
+    except (OSError, ValueError, SyntaxError, EOFError,
+            Image.DecompressionBombError, Image.DecompressionBombWarning):
+        status, detail = 400, "Invalid image file."
+    finally:
+        try:
+            file.file.seek(0)
+        finally:
+            image_processing_slot.release()
+    # Avoid keeping decoder frames and native allocations in the HTTP error.
+    raise HTTPException(status_code=status, detail=detail, headers=headers)
 
 
 def validate_video_header(header: bytes, content_type: str) -> None:
@@ -741,34 +841,7 @@ def _process_upload(slug, file, access, trace):
     preview_bytes = None
 
     if file.content_type.startswith("image/"):
-        try:
-            file.file.seek(0)
-            with trace.step("image_read"):
-                image_bytes = file.file.read(MAX_IMAGE_BYTES + 1)
-
-            if len(image_bytes) > MAX_IMAGE_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail="Image exceeds the 25 MB limit."
-                )
-
-            with trace.step("image_decode_validate"):
-                validate_image_content(image_bytes, file.content_type)
-
-            with trace.step("thumbnail_generate"):
-                thumbnail_bytes = create_image_thumbnail(image_bytes)
-
-            with trace.step("preview_generate"):
-                preview_bytes = create_image_preview(image_bytes)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid image file."
-            ) from exc
-        finally:
-            file.file.seek(0)
+        thumbnail_bytes, preview_bytes = _process_uploaded_image(file, file_size, trace)
 
     if file.content_type.startswith("video/"):
         if file_size is None:
@@ -779,7 +852,8 @@ def _process_upload(slug, file, access, trace):
         if file_size > MAX_VIDEO_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail="Video exceeds the 250 MB limit."
+                detail="Video exceeds the 250 MB limit.",
+                headers={UPLOAD_ERROR_HEADER: UPLOAD_BYTES_LIMIT},
             )
 
         file.file.seek(0)

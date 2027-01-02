@@ -1,15 +1,25 @@
-import { state } from './state.js?v=6'
-import { startCamera } from './camera.js?v=16'
-import { loadGallery } from './gallery.js?v=9'
+import { state } from './state.js?v=8'
+import { cameraStartOutcome, restoreCameraPreview, startCamera } from './camera.js?v=19'
+import { loadGallery, setGalleryRecovery } from './gallery.js?v=12'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
+import { pauseUploads, updateSendButton, uploadWaitMs } from './upload_cooldown.js?v=1'
 import {
     clearSelectedPhotos,
     markSelectedPhotoUploaded,
     renderSelectedPhotos,
     updateSelectedPhotoStatus
-} from './gallery_upload.js?v=3'
+} from './gallery_upload.js?v=8'
+
+const CHECK_GALLERY = 'Actualizează galeria înainte de a reîncerca. Fișierul poate fi deja salvat.'
+const UNCONFIRMED_MESSAGE = `Salvarea nu a putut fi confirmată. ${CHECK_GALLERY}`
+const MEDIA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const UPLOAD_LIMIT_MESSAGES = {
+    upload_bytes_limit: 'Fișierul sau cererea de încărcare este prea mare. Alege un fișier mai mic.',
+    image_resolution_limit: 'Rezoluția fotografiei este prea mare pentru formatul ales.',
+    jpeg_processing_limit: 'Acest JPEG necesită prea multă memorie pentru procesare. Alege o fotografie cu rezoluție mai mică.'
+}
 
 export async function sendFile() {
     const pendingPhotos = state.selectedPhotos.some(
@@ -19,6 +29,10 @@ export async function sendFile() {
         (!state.capturedFile && !pendingPhotos) ||
         document.body.classList.contains('uploading')
     ) {
+        return
+    }
+    if (uploadWaitMs() > 0) {
+        updateSendButton()
         return
     }
 
@@ -61,13 +75,15 @@ export async function sendFile() {
         'Se pregătește upload-ul...'
     )
 
+    const sentFile = state.capturedFile
     const formData = new FormData()
 
     formData.append(
         'file',
-        state.capturedFile
+        sentFile
     )
 
+    let cameraRestart
     try {
         const result =
             await uploadWithProgress(
@@ -91,8 +107,24 @@ export async function sendFile() {
                 }
             )
 
-        if (!result.ok) {
-            throw new Error(uploadErrorMessage(result))
+        if (state.capturedFile !== sentFile) {
+            if (result.outcome === 'confirmed') void loadGallery(true)
+            return
+        }
+
+        if (result.outcome !== 'confirmed') {
+            const uncertain = result.outcome === 'uncertain'
+            if (uncertain) setGalleryRecovery(sentFile, true)
+            message.hidden = false
+            message.textContent = result.message
+            if (!uncertain && state.unconfirmedUploads.has(sentFile)) {
+                message.textContent += ` ${CHECK_GALLERY}`
+            }
+            showUploadProgress(
+                getCurrentProgress(),
+                uncertain ? 'Salvare neconfirmată' : 'Încărcare respinsă'
+            )
+            return
         }
 
         showUploadProgress(
@@ -106,26 +138,21 @@ export async function sendFile() {
             'Fișier încărcat cu succes.'
 
         resetCapturedMedia()
-        await startCamera()
-        await loadGallery(true)
+        cameraRestart = await startCamera()
+        void loadGallery(true)
 
-    } catch (err) {
-        message.hidden = false
-        message.textContent =
-            'Eroare: ' + err.message
-
-        sendButton.disabled = false
-        retakeButton.disabled = false
-
-        showUploadProgress(
-            getCurrentProgress(),
-            'Upload eșuat'
-        )
     } finally {
         document.body.classList.remove(
             'uploading'
         )
+        updateSendButton()
+        retakeButton.disabled = false
         galleryButton.disabled = false
+    }
+
+    // Returning to the foreground can have skipped restoration while the upload was still active.
+    if (cameraRestart && cameraStartOutcome(cameraRestart) === 'cancelled') {
+        await restoreCameraPreview()
     }
 }
 
@@ -137,7 +164,9 @@ async function sendSelectedPhotos(eventSlug, message) {
         photo.file && photo.status !== 'success'
     )
     let succeeded = 0
-    let failed = 0
+    let rejected = 0
+    let uncertain = 0
+    let paused = false
 
     sendButton.disabled = true
     retakeButton.disabled = true
@@ -173,42 +202,95 @@ async function sendSelectedPhotos(eventSlug, message) {
                         )
                     }
                 )
-                if (!result.ok) throw new Error(uploadErrorMessage(result))
-                markSelectedPhotoUploaded(photo)
-                succeeded++
+                if (result.outcome === 'confirmed') {
+                    markSelectedPhotoUploaded(photo)
+                    succeeded++
+                    continue
+                }
+
+                if (result.outcome === 'uncertain') setGalleryRecovery(photo.file, true)
+                photo.status = state.unconfirmedUploads.has(photo.file) ? 'uncertain' : 'error'
+                photo.error = result.message
+                if (photo.status === 'uncertain') uncertain++
+                else rejected++
+                updateSelectedPhotoStatus(photo)
+                if (result.rateLimited) {
+                    paused = true
+                    break
+                }
             } catch (err) {
                 photo.status = 'error'
                 photo.error = err.message || 'Încărcarea a eșuat.'
                 updateSelectedPhotoStatus(photo)
-                failed++
+                rejected++
             }
         }
 
-        message.textContent = failed
-            ? `${succeeded} fotografii încărcate, ${failed} eșuate. Poți reîncerca doar fotografiile eșuate.`
+        message.textContent = uncertain || rejected
+            ? `Încărcate: ${succeeded}. Respinse: ${rejected}. Neconfirmate: ${uncertain}.`
             : `${succeeded} fotografii încărcate cu succes.`
-        showUploadProgress(100, failed ? 'Finalizat cu erori' : 'Gata')
-        if (succeeded) await loadGallery(true)
+        if (uncertain) {
+            message.textContent += ` ${CHECK_GALLERY}`
+        }
+        if (paused) {
+            message.textContent += ' Lotul a fost suspendat. Continuă manual când butonul de trimitere redevine disponibil.'
+            showUploadProgress(getCurrentProgress(), 'Lot suspendat')
+        } else {
+            showUploadProgress(100, uncertain || rejected ? 'Încărcare finalizată parțial' : 'Gata')
+        }
+        if (succeeded) void loadGallery(true)
     } finally {
         document.body.classList.remove('uploading')
         galleryButton.disabled = false
         retakeButton.disabled = false
-        sendButton.disabled = !state.selectedPhotos.some(photo => photo.file)
-        sendButton.textContent = failed ? 'Reîncearcă eșuate' : 'Trimite'
+        updateSendButton()
         renderSelectedPhotos()
     }
 }
 
-function uploadErrorMessage(result) {
-    if (result.status === 429) return 'Momentan sunt multe încărcări în desfășurare. Încearcă din nou peste câteva secunde.'
-    if (result.status === 413) return 'Fișierul depășește limita permisă.'
-    if (result.status === 404) return 'Evenimentul sau codul de acces nu mai este valid.'
-    if (result.status === 400) return 'Serverul nu a acceptat formatul fișierului.'
-    return 'Încărcarea a eșuat pe server. Încearcă din nou.'
+function uploadResponse(status, responseText, getHeader) {
+    if (status >= 200 && status < 300) {
+        let data
+        try {
+            data = JSON.parse(responseText)
+        } catch {
+            return { outcome: 'uncertain', message: UNCONFIRMED_MESSAGE }
+        }
+
+        const id = data?.media?.id
+        const validId = typeof id === 'string' && id.length === 36 && MEDIA_UUID.test(id)
+        if (data?.success === true && validId) return { outcome: 'confirmed', data }
+        if (data?.success === false) {
+            return { outcome: 'rejected', message: 'Serverul a respins încărcarea.' }
+        }
+    } else if (status >= 400 && status < 500 && status !== 408) {
+        if (status === 429) {
+            pauseUploads(getHeader('Retry-After'))
+            return {
+                outcome: 'rejected',
+                rateLimited: true,
+                message: 'Momentan sunt multe încărcări în desfășurare. Reîncearcă atunci când butonul redevine disponibil.'
+            }
+        }
+        if (status === 413) {
+            const code = getHeader('X-Upload-Error')
+            const message = Object.hasOwn(UPLOAD_LIMIT_MESSAGES, code)
+                ? UPLOAD_LIMIT_MESSAGES[code] : 'Fișierul depășește limita permisă.'
+            return { outcome: 'rejected', message }
+        }
+        const messages = {
+            400: 'Serverul a respins fișierul. Verifică dacă este valid și într-un format acceptat.',
+            404: 'Evenimentul sau codul de acces nu mai este valid.',
+            422: 'Serverul a respins cererea de încărcare.'
+        }
+        return { outcome: 'rejected', message: messages[status] || 'Serverul a respins încărcarea.' }
+    }
+
+    return { outcome: 'uncertain', message: UNCONFIRMED_MESSAGE }
 }
 
 export async function retakeCapture() {
-    if (document.body.classList.contains('uploading')) {
+    if (state.mediaRecorder || state.videoStarting || document.body.classList.contains('uploading')) {
         return
     }
 
@@ -231,17 +313,11 @@ function uploadWithProgress(
     onProgress
 ) {
     return new Promise(
-        (resolve, reject) => {
+        resolve => {
             const xhr =
                 new XMLHttpRequest()
             const started = perfStart()
             let transferFinished = null
-
-            xhr.open(
-                'POST',
-                url,
-                true
-            )
 
             xhr.upload.onprogress =
                 event => {
@@ -272,51 +348,30 @@ function uploadWithProgress(
             }
 
             xhr.onload = () => {
-                perfRecord('upload_after_transfer', transferFinished,
-                    xhr.status >= 200 && xhr.status < 300 ? 'ok' : 'http_error')
-                perfRecord('upload_total', started,
-                    xhr.status >= 200 && xhr.status < 300 ? 'ok' : 'http_error')
-                let data = {}
-
-                try {
-                    data =
-                        xhr.responseText
-                            ? JSON.parse(
-                                xhr.responseText
-                            )
-                            : {}
-                } catch {
-                    data = {}
+                const result = uploadResponse(xhr.status, xhr.responseText, name => xhr.getResponseHeader?.(name))
+                let outcome = 'http_error'
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    outcome = result.outcome === 'confirmed' ? 'ok' : result.outcome
                 }
-
-                resolve({
-                    ok:
-                        xhr.status >= 200 &&
-                        xhr.status < 300,
-                    status: xhr.status,
-                    data
-                })
+                perfRecord('upload_after_transfer', transferFinished, outcome)
+                perfRecord('upload_total', started, outcome)
+                resolve(result)
             }
 
-            xhr.onerror = () => {
-                perfRecord('upload_total', started, 'network_error')
-                reject(
-                    new Error(
-                        'Conexiunea s-a întrerupt în timpul upload-ului.'
-                    )
-                )
+            const interrupted = outcome => {
+                perfRecord('upload_total', started, outcome)
+                resolve({ outcome: 'uncertain', message: UNCONFIRMED_MESSAGE })
             }
+            xhr.onerror = () => interrupted('network_error')
+            xhr.onabort = () => interrupted('aborted')
+            xhr.ontimeout = () => interrupted('timeout')
 
-            xhr.onabort = () => {
-                perfRecord('upload_total', started, 'aborted')
-                reject(
-                    new Error(
-                        'Upload-ul a fost anulat.'
-                    )
-                )
+            try {
+                xhr.open('POST', url, true)
+                xhr.send(formData)
+            } catch {
+                interrupted('network_error')
             }
-
-            xhr.send(formData)
         }
     )
 }
@@ -406,6 +461,7 @@ function hideUploadProgress() {
 }
 
 function resetCapturedMedia() {
+    setGalleryRecovery(state.capturedFile, false)
     state.capturedFile = null
     state.recordedChunks = []
     clearSelectedPhotos()
@@ -413,11 +469,6 @@ function resetCapturedMedia() {
     document.getElementById(
         'galleryFileInput'
     ).value = ''
-
-    const sendButton =
-        document.getElementById(
-            'btnSend'
-        )
 
     const retakeButton =
         document.getElementById(
@@ -439,7 +490,6 @@ function resetCapturedMedia() {
             'previewVideo'
         )
 
-    sendButton.disabled = false
     retakeButton.disabled = false
 
     preview.style.display = 'none'

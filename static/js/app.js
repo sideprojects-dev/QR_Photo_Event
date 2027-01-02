@@ -1,34 +1,36 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=8'
 import {
+    restoreCameraPreview,
     startCamera,
     stopCamera,
     flipCamera
-} from './camera.js?v=16'
+} from './camera.js?v=19'
 
-import { takePhoto } from './photo.js?v=15'
+import { takePhoto } from './photo.js?v=18'
 
 import {
     toggleVideo,
     stopRecordingForBackground
-} from './video.js?v=15'
+} from './video.js?v=18'
 
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=15'
+} from './upload.js?v=21'
 
 import {
     openGalleryPicker,
     handleGalleryFileChange,
     bindSelectedPhotoPreviewEvents
-} from './gallery_upload.js?v=3'
+} from './gallery_upload.js?v=8'
 
 import {
     loadGallery,
     loadMoreGallery,
+    refreshGallery,
     closeGalleryModal,
     bindGalleryModalEvents
-} from './gallery.js?v=9'
+} from './gallery.js?v=12'
 
 function bindControls() {
     document.getElementById(
@@ -87,6 +89,11 @@ function bindControls() {
         loadMoreGallery
     )
 
+    document.getElementById('btnRefreshGallery')?.addEventListener(
+        'click',
+        refreshGallery
+    )
+
     document.getElementById(
         'btnCloseGallery'
     )?.addEventListener(
@@ -109,16 +116,7 @@ function bindMediaLifecycle() {
                 return
             }
 
-            // Dacă avem deja o poză/video făcut, păstrăm preview-ul.
-            if (
-                state.capturedFile ||
-                state.selectedPhotos.length ||
-                state.isRecording
-            ) {
-                return
-            }
-
-            await startCamera()
+            await restoreCameraPreview()
         }
     )
 

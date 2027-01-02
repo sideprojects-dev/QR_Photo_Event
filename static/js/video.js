@@ -1,8 +1,11 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=8'
+import { updateSendButton } from './upload_cooldown.js?v=1'
 import {
+    cameraStartOutcome,
+    restoreCameraPreview,
     startCamera,
     stopCamera
-} from './camera.js?v=16'
+} from './camera.js?v=19'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 import { createMirroredVideoStream } from './mirrored_video.js?v=1'
 
@@ -33,29 +36,30 @@ function getSupportedVideoMimeType() {
 }
 
 export async function toggleVideo() {
-    if (!state.isRecording) {
-        await startRecording()
+    if (state.isRecording) {
+        stopRecording()
         return
     }
 
-    stopRecording()
+    if (state.videoStarting || state.mediaRecorder || state.capturedFile || state.selectedPhotos.length ||
+        document.body.classList.contains('uploading')) return
+
+    state.videoStarting = true
+    let outcome
+    try {
+        // Preview-ul foto nu ține microfonul pornit.
+        outcome = cameraStartOutcome(await startCamera({ withAudio: true }))
+        if (outcome === 'ready') startRecording()
+        if (outcome === 'unavailable') {
+            document.getElementById('message').textContent = 'Camera nu este disponibilă.'
+        }
+    } finally {
+        state.videoStarting = false
+    }
+    if (outcome === 'cancelled') await restoreCameraPreview()
 }
 
-async function startRecording() {
-    // Preview-ul foto nu mai ține microfonul pornit.
-    // Îl pornim doar când utilizatorul începe efectiv filmarea.
-    await startCamera({
-        withAudio: true
-    })
-
-    if (!state.stream) {
-        document.getElementById(
-            'message'
-        ).textContent =
-            'Camera nu este disponibilă.'
-        return
-    }
-
+function startRecording() {
     state.recordedChunks = []
 
     const mimeType =
@@ -286,7 +290,9 @@ function buildRecordedVideo() {
 
     state.recordedChunks = []
     state.mediaRecorder = null
+    state.isRecording = false
     stopMirroredRecording()
+    resetRecordingButtons()
 
     if (blob.size === 0) {
         stopCamera()
@@ -342,6 +348,7 @@ export function showVideoPreview(blob) {
     document.body.classList.add(
         'capture-ready'
     )
+    updateSendButton()
 
     stopCamera()
 
