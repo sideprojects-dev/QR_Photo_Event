@@ -46,6 +46,35 @@ codul QR, astfel încât invitații de pe aceeași rețea nu împart o cotă per
 Cu mai multe procese sau instanțe, fiecare aplică propriile limite; pentru o
 cotă comună ar fi necesar un coordonator extern.
 
+Serverul verifică rezoluția fotografiei înainte de decodarea completă. Limitele
+sunt 50 MP pentru JPEG, 25 MP pentru PNG și 13 MP pentru WebP. Pentru JPEG se
+aplică și un buget de 200 MiB pentru coeficienții decodorului și bufferul de
+pixeli. O fotografie peste buget primește HTTP 413.
+
+Fiecare proces admite o singură procesare de imagine simultan. Dacă aceasta
+este ocupată, o altă fotografie primește HTTP 429 cu `Retry-After: 2` și poate
+fi retrimisă manual. Originalul este transmis către Drive cu aceiași octeți.
+Miniatura și previzualizarea sunt generate și încărcate ca variante opționale.
+Imaginea Docker setează `MALLOC_MMAP_THRESHOLD_=131072` la pornirea procesului.
+Acest prag fix ajută glibc să returneze sistemului bufferele mari după fiecare
+procesare, inclusiv când cererile succesive folosesc thread-uri diferite.
+
+Dacă salvarea rămâne neconfirmată, fișierul rămâne disponibil pe pagina
+evenimentului. Folosește **Actualizează galeria** înainte de a reîncerca.
+
+Benchmarkul folosește imagini sintetice și înlocuiește apelurile către
+Supabase și Drive. Pentru a-l rula în Linux cu limita de memorie folosită la
+validare, construiește imaginea din repository și rulează:
+
+```text
+docker build -t qr-photo-bench .
+docker run --rm --network none --memory 512m --memory-swap 512m --cpus 1 qr-photo-bench python benchmarks/image_upload_memory.py
+```
+
+Măsurătorile JSON conțin RSS de bază și RSS maxim pentru fiecare proces Linux,
+timpii etapelor de procesare și codurile HTTP. Poți alege cazuri cu `--cases`,
+numărul cererilor simultane cu `--workers` și repetările cu `--rounds`.
+
 ## Măsurători de performanță (H7.1)
 
 Măsurătorile detaliate sunt dezactivate implicit. Pentru server, setează
