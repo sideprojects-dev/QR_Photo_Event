@@ -186,6 +186,7 @@ export function updateSelectedPhotoStatus(photo) {
         uploading: `Se transmite: ${photo.progress}%`,
         processing: 'Fișier trimis. Se procesează...',
         success: 'Încărcată cu succes',
+        uncertain: photo.error,
         error: `Eroare: ${photo.error}`
     }
     elements.status.textContent = labels[photo.status]

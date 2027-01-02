@@ -15,13 +15,13 @@ import {
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=15'
+} from './upload.js?v=16'
 
 import {
     openGalleryPicker,
     handleGalleryFileChange,
     bindSelectedPhotoPreviewEvents
-} from './gallery_upload.js?v=3'
+} from './gallery_upload.js?v=4'
 
 import {
     loadGallery,
@@ -85,6 +85,11 @@ function bindControls() {
     )?.addEventListener(
         'click',
         loadMoreGallery
+    )
+
+    document.getElementById('btnRefreshGallery')?.addEventListener(
+        'click',
+        () => loadGallery(true)
     )
 
     document.getElementById(

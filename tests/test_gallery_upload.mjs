@@ -12,7 +12,8 @@ import {
 import { retakeCapture, sendFile } from '../static/js/upload.js'
 import {
     clearPreviewObjectUrl,
-    clearSelectionPreviewUrls
+    clearSelectionPreviewUrls,
+    replacePreviewObjectUrl
 } from '../static/js/preview_urls.js?v=2'
 import { startCamera } from '../static/js/camera.js?v=16'
 
@@ -61,9 +62,10 @@ function mockPage() {
             'closeSelectedPhotoPreview',
             'uploadProgress', 'uploadProgressBar',
             'uploadProgressPercent', 'uploadProgressLabel',
-            'galleryGrid', 'galleryEmpty', 'galleryMessage', 'btnLoadMore'
+            'galleryGrid', 'galleryEmpty', 'galleryMessage', 'btnLoadMore', 'btnRefreshGallery'
         ].map(id => [id, mockElement()])
     )
+    elements.btnRefreshGallery.hidden = true
 
     const originalDocument = globalThis.document
     const originalUrl = globalThis.URL
@@ -309,15 +311,22 @@ test('exactly ten photos can be selected without starting an upload', async () =
     }
 })
 
-test('batch upload continues after errors and retries only failed photos', async () => {
+test('batch upload retains uncertain and rejected photos and retries only pending files', async () => {
     const page = mockPage()
     const originalWindow = globalThis.window
     const originalXhr = globalThis.XMLHttpRequest
     const originalFetch = globalThis.fetch
-    const files = ['one.jpg', 'two.png', 'three.webp'].map((name, index) =>
-        selectedFile(name, ['image/jpeg', 'image/png', 'image/webp'][index])
+    const files = ['one.jpg', 'two.png', 'three.webp', 'four.jpg'].map((name, index) =>
+        selectedFile(name, ['image/jpeg', 'image/png', 'image/webp', 'image/jpeg'][index])
     )
-    const statuses = [201, 500, 201, 201]
+    const responses = [
+        [201, '{"success":true,"media":{"id":1}}'],
+        [200, '{}'],
+        [422, '{}'],
+        [200, '{"success":true,"media":{"id":"media-4"}}'],
+        [200, '{"success":true,"media":{"id":2}}'],
+        [200, '{"success":true,"media":{"id":3}}']
+    ]
     const requests = []
     const processingSnapshots = []
 
@@ -334,7 +343,7 @@ test('batch upload continues after errors and retries only failed photos', async
         }
         send(formData) {
             requests.push({ url: this.url, name: formData.get('file').name })
-            const status = statuses.shift()
+            const [status, responseText] = responses.shift()
             queueMicrotask(() => {
                 this.upload.onprogress({ lengthComputable: true, loaded: 50, total: 100 })
                 this.upload.onprogress({ lengthComputable: true, loaded: 100, total: 100 })
@@ -342,7 +351,7 @@ test('batch upload continues after errors and retries only failed photos', async
                     state.selectedPhotos.find(photo => photo.name === formData.get('file').name).status
                 )
                 this.status = status
-                this.responseText = status === 500 ? '{"detail":"failure"}' : '{}'
+                this.responseText = responseText
                 this.onload()
             })
         }
@@ -351,35 +360,39 @@ test('batch upload continues after errors and retries only failed photos', async
     try {
         page.elements.galleryFileInput.files = files
         handleGalleryFileChange({ currentTarget: page.elements.galleryFileInput })
-        assert.equal(state.selectedPhotos.length, 3)
-        assert.equal(page.elements.photoSelectionGrid.children.length, 3)
+        assert.equal(state.selectedPhotos.length, 4)
+        assert.equal(page.elements.photoSelectionGrid.children.length, 4)
         assert.equal(requests.length, 0)
 
         const firstSend = sendFile()
         await sendFile()
         await firstSend
 
-        assert.equal(requests.length, 3)
-        assert.deepEqual(processingSnapshots, ['processing', 'processing', 'processing'])
+        assert.equal(requests.length, 4)
+        assert.deepEqual(processingSnapshots, Array(4).fill('processing'))
         assert.deepEqual(requests.map(request => request.name), files.map(file => file.name))
         assert.ok(requests.every(request => request.url === '/upload/event?access=access-code'))
         assert.deepEqual(state.selectedPhotos.map(photo => photo.status), [
-            'success', 'error', 'success'
+            'success', 'uncertain', 'error', 'success'
         ])
         assert.equal(state.selectedPhotos[0].file, null)
         assert.equal(state.selectedPhotos[1].file, files[1])
-        assert.equal(state.selectedPhotos[2].file, null)
-        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-3'])
-        assert.equal(page.elements.btnSend.textContent, 'Reîncearcă eșuate')
-        assert.match(state.selectedPhotos[1].elements.status.textContent, /Eroare/)
+        assert.equal(state.selectedPhotos[2].file, files[2])
+        assert.equal(state.selectedPhotos[3].file, null)
+        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-4'])
+        assert.equal(page.elements.btnSend.textContent, 'Reîncearcă')
+        assert.match(state.selectedPhotos[1].elements.status.textContent, /Salvarea nu a putut fi confirmată/)
+        assert.match(state.selectedPhotos[2].elements.status.textContent, /Eroare/)
+        assert.match(page.elements.message.textContent, /Respinse: 1. Neconfirmate: 1/)
+        assert.equal(page.elements.btnRefreshGallery.hidden, false)
 
         await sendFile()
-        assert.equal(requests.length, 4)
-        assert.equal(requests[3].name, files[1].name)
+        assert.equal(requests.length, 6)
+        assert.deepEqual(requests.slice(4).map(request => request.name), [files[1].name, files[2].name])
         assert.ok(state.selectedPhotos.every(photo => photo.status === 'success'))
         assert.ok(state.selectedPhotos.every(photo => photo.file === null))
         assert.equal(page.elements.btnSend.disabled, true)
-        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-3', 'blob:test-2'])
+        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-4', 'blob:test-2', 'blob:test-3'])
 
         await retakeCapture()
         assert.equal(state.selectedPhotos.length, 0)
@@ -411,7 +424,7 @@ test('429 explains overload and keeps the photo for a manual retry', async () =>
             requests++
             queueMicrotask(() => {
                 this.status = requests === 1 ? 429 : 200
-                this.responseText = '{}'
+                this.responseText = '{"success":true,"media":{"id":7}}'
                 this.onload()
             })
         }
@@ -495,11 +508,98 @@ test('video preview is shown and a failed upload retains the selected file', asy
         assert.equal(page.elements.btnSend.disabled, false)
         assert.equal(page.elements.btnRetake.disabled, false)
         assert.equal(page.classes.has('uploading'), false)
-        assert.match(page.elements.message.textContent, /Încărcarea a eșuat/)
+        assert.match(page.elements.message.textContent, /Fișierul poate fi deja salvat/)
         assert.deepEqual(page.revoked, [])
     } finally {
         page.restore()
         globalThis.window = originalWindow
         globalThis.XMLHttpRequest = originalXhr
+    }
+})
+
+test('capture is cleared only after an explicit upload confirmation', async t => {
+    const cases = [
+        ['valid HTTP 200', 200, '{"success":true,"media":{"id":71}}', 'confirmed'],
+        ['valid HTTP 201', 201, '{"success":true,"media":{"id":"media-72"}}', 'confirmed'],
+        ['HTML', 200, '<html>OK</html>', 'uncertain'],
+        ['malformed JSON', 200, '{"success":', 'uncertain'],
+        ['empty body', 200, '', 'uncertain'],
+        ['empty JSON', 200, '{}', 'uncertain'],
+        ['JSON null', 200, 'null', 'uncertain'],
+        ['explicit rejection', 200, '{"success":false,"media":{"id":1}}', 'rejected'],
+        ['incorrect success type', 200, '{"success":"true","media":{"id":1}}', 'uncertain'],
+        ['missing media', 200, '{"success":true}', 'uncertain'],
+        ['missing ID', 200, '{"success":true,"media":{}}', 'uncertain'],
+        ['blank ID', 200, '{"success":true,"media":{"id":" "}}', 'uncertain']
+    ]
+    for (const id of [null, {}, [], true, 0, 1.5, 9007199254740992, '..', '/']) {
+        cases.push([`invalid ID ${JSON.stringify(id)}`, 200,
+            JSON.stringify({ success: true, media: { id } }), 'uncertain'])
+    }
+    for (const status of [400, 413, 422, 429, 500, 503]) {
+        cases.push([`HTTP ${status}`, status, '{"success":true,"media":{"id":1}}',
+            status < 500 ? 'rejected' : 'uncertain'])
+    }
+    for (const event of ['error', 'abort', 'timeout']) {
+        cases.push([`XHR ${event}`, 0, '', 'uncertain', event])
+    }
+
+    for (const [label, status, responseText, outcome, event = 'load'] of cases) {
+        await t.test(label, async () => {
+            const page = mockPage()
+            const { window, XMLHttpRequest, fetch } = globalThis
+            const photo = selectedFile('capture.jpg', 'image/jpeg')
+            let uploads = 0
+            let galleryLoads = 0
+            globalThis.window = { EVENT_SLUG: 'event' }
+            globalThis.fetch = async () => {
+                galleryLoads++
+                return { ok: true, json: async () => ({ items: [] }) }
+            }
+            globalThis.XMLHttpRequest = class {
+                upload = {}
+                open() {}
+                send(formData) {
+                    uploads++
+                    assert.equal(formData.get('file'), photo)
+                    this.status = status
+                    this.responseText = responseText
+                    queueMicrotask(() => this[`on${event}`]())
+                }
+            }
+
+            try {
+                state.capturedFile = photo
+                page.classes.add('capture-ready')
+                page.elements.preview.src = replacePreviewObjectUrl(photo)
+                await sendFile()
+                assert.equal(uploads, 1)
+                assert.equal(page.classes.has('uploading'), false)
+                assert.equal(page.elements.btnSend.disabled, false)
+                assert.equal(page.elements.btnRetake.disabled, false)
+                assert.equal(page.elements.btnRefreshGallery.hidden, outcome !== 'uncertain')
+                if (outcome === 'confirmed') {
+                    assert.equal(galleryLoads, 1)
+                    assert.equal(state.capturedFile, null)
+                    assert.deepEqual(page.revoked, ['blob:test-1'])
+                    assert.match(page.elements.message.textContent, /cu succes/)
+                } else {
+                    assert.equal(galleryLoads, 0)
+                    assert.equal(state.capturedFile, photo)
+                    assert.equal(page.elements.preview.src, 'blob:test-1')
+                    assert.deepEqual(page.revoked, [])
+                    assert.equal(page.classes.has('capture-ready'), true)
+                    assert.equal(page.elements.uploadProgressLabel.textContent,
+                        outcome === 'uncertain' ? 'Salvare neconfirmată' : 'Încărcare respinsă')
+                    if (outcome === 'uncertain') {
+                        assert.match(page.elements.message.textContent, /Actualizează galeria înainte/)
+                        assert.match(page.elements.message.textContent, /poate fi deja salvat/)
+                    }
+                }
+            } finally {
+                page.restore()
+                Object.assign(globalThis, { window, XMLHttpRequest, fetch })
+            }
+        })
     }
 })
