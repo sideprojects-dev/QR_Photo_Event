@@ -15,13 +15,13 @@ import {
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=18'
+} from './upload.js?v=19'
 
 import {
     openGalleryPicker,
     handleGalleryFileChange,
     bindSelectedPhotoPreviewEvents
-} from './gallery_upload.js?v=6'
+} from './gallery_upload.js?v=7'
 
 import {
     loadGallery,
@@ -29,7 +29,7 @@ import {
     refreshGallery,
     closeGalleryModal,
     bindGalleryModalEvents
-} from './gallery.js?v=11'
+} from './gallery.js?v=12'
 
 function bindControls() {
     document.getElementById(

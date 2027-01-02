@@ -7,7 +7,7 @@ import {
     loadGallery,
     navigateGalleryPhoto,
     openGalleryModal
-} from '../static/js/gallery.js?v=11'
+} from '../static/js/gallery.js?v=12'
 import { state } from '../static/js/state.js?v=8'
 
 function element() {
@@ -42,9 +42,9 @@ test('gallery modal navigates loaded photos by buttons, keyboard, and swipe', as
     const originalInfo = console.info
     const performanceLogs = []
     const items = [
-        { id: 'photo-1', content_type: 'image/jpeg' },
-        { id: 'video-1', content_type: 'video/mp4' },
-        { id: 'photo-2', content_type: 'image/png' }
+        { id: '00000000-0000-4000-8000-000000000001', content_type: 'image/jpeg' },
+        { id: '00000000-0000-4000-8000-000000000002', content_type: 'video/mp4' },
+        { id: '00000000-0000-4000-8000-000000000003', content_type: 'image/png' }
     ]
     const ids = [
         'galleryGrid', 'galleryEmpty', 'galleryMessage', 'btnLoadMore',
@@ -64,7 +64,7 @@ test('gallery modal navigates loaded photos by buttons, keyboard, and swipe', as
     globalThis.window = { EVENT_SLUG: 'event', EVENT_ACCESS: 'code' }
     globalThis.fetch = async () => ({
         ok: true,
-        json: async () => ({ items, pagination: { has_more: false } })
+        json: async () => ({ items, pagination: { limit: 30, offset: 0, has_more: false, next_offset: null } })
     })
     console.info = label => {
         if (label === 'qr_photo_perf') performanceLogs.push(label)
@@ -84,32 +84,32 @@ test('gallery modal navigates loaded photos by buttons, keyboard, and swipe', as
         assert.equal(elements.galleryModal.classList.contains('is-open'), true)
         assert.equal(elements.galleryPrevious.disabled, true)
         assert.equal(elements.galleryNext.disabled, false)
-        assert.match(elements.galleryModalImage.src, /photo-1\/preview/)
+        assert.ok(elements.galleryModalImage.src.includes(`${items[0].id}/preview`))
         elements.galleryModalImage.onload()
         assert.equal(elements.galleryModalImage.style.display, 'block')
 
         elements.galleryNext.listeners.click()
-        assert.match(elements.galleryModalImage.src, /photo-2\/preview/)
-        assert.match(elements.galleryDownload.href, /photo-2\/download/)
+        assert.ok(elements.galleryModalImage.src.includes(`${items[2].id}/preview`))
+        assert.ok(elements.galleryDownload.href.includes(`${items[2].id}/download`))
         assert.match(elements.galleryDownload.href, /access=code/)
         assert.equal(elements.galleryNext.disabled, true)
         navigateGalleryPhoto(1)
-        assert.match(elements.galleryModalImage.src, /photo-2\/preview/)
+        assert.ok(elements.galleryModalImage.src.includes(`${items[2].id}/preview`))
 
         documentListeners.keydown({ key: 'ArrowLeft' })
-        assert.match(elements.galleryModalImage.src, /photo-1\/preview/)
+        assert.ok(elements.galleryModalImage.src.includes(`${items[0].id}/preview`))
         elements.galleryModal.listeners.touchstart({
             touches: [{ clientX: 200, clientY: 80 }]
         })
         elements.galleryModal.listeners.touchend({
             changedTouches: [{ clientX: 80, clientY: 85 }]
         })
-        assert.match(elements.galleryModalImage.src, /photo-2\/preview/)
+        assert.ok(elements.galleryModalImage.src.includes(`${items[2].id}/preview`))
 
         openGalleryModal(items[1])
         assert.equal(elements.galleryPrevious.hidden, true)
         assert.equal(elements.galleryNext.hidden, true)
-        assert.match(elements.galleryModalVideo.src, /video-1/)
+        assert.ok(elements.galleryModalVideo.src.includes(items[1].id))
         closeGalleryModal()
         assert.equal(elements.galleryModal.classList.contains('is-open'), false)
         assert.equal(elements.galleryModal['aria-hidden'], 'true')

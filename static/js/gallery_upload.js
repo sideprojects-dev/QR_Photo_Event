@@ -1,7 +1,7 @@
 import { state } from './state.js?v=8'
 import { startCamera, stopCamera } from './camera.js?v=18'
 import { showVideoPreview } from './video.js?v=17'
-import { setGalleryRecovery } from './gallery.js?v=11'
+import { setGalleryRecovery } from './gallery.js?v=12'
 import { updateSendButton } from './upload_cooldown.js?v=1'
 import {
     createSelectionPreviewUrl,
