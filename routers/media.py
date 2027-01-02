@@ -371,6 +371,9 @@ def _prepare_uploaded_image(file, file_size, trace):
         with warnings.catch_warnings(), trace.step("image_decode_validate"):
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             image = resources.enter_context(closing(Image.open(source, formats=(image_format,))))
+            if image.format != image_format:
+                # The JPEG plugin can return an MPO object after inspecting its metadata.
+                raise ValueError("Detected image format does not match the declared content type")
             _check_image_size(image.size, image_format)
             thumb_size = _variant_size(image.size, THUMBNAIL_MAX_SIZE)
             preview_size = _variant_size(image.size, PREVIEW_MAX_SIZE)

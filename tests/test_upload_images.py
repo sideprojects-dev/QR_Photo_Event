@@ -61,6 +61,22 @@ class ImageUploadTests(unittest.TestCase):
         response = self.upload(buffer.getvalue(), "image/jpeg")
         self.assertEqual(response.status_code, 400)
 
+    def test_multi_picture_mpo_declared_as_jpeg_is_rejected(self):
+        with (
+            io.BytesIO() as data,
+            Image.new("RGB", (32, 24), "red") as first,
+            Image.new("RGB", (32, 24), "blue") as second,
+        ):
+            first.save(data, format="MPO", save_all=True, append_images=[second])
+            photo = data.getvalue()
+            data.seek(0)
+            with Image.open(data, formats=("JPEG",)) as image:
+                self.assertEqual(image.format, "MPO")
+                self.assertEqual(image.n_frames, 2)
+
+        response = self.upload(photo, "image/jpeg")
+        self.assertEqual(response.status_code, 400)
+
     def test_oversized_image_is_rejected_before_drive(self):
         with patch.object(media, "MAX_IMAGE_BYTES", 8):
             response = self.upload(b"123456789", "image/jpeg")

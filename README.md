@@ -55,7 +55,9 @@ cotă comună ar fi necesar un coordonator extern.
 Serverul verifică rezoluția fotografiei înainte de decodarea completă. Limitele
 sunt 50 MP pentru JPEG, 25 MP pentru PNG și 13 MP pentru WebP. Pentru JPEG se
 aplică și un buget de 200 MiB pentru coeficienții decodorului și bufferul de
-pixeli. O fotografie peste buget primește HTTP 413.
+pixeli. Pragurile sunt conservatoare. Unele JPEG-uri 4:4:4 sau CMYK și unele
+imagini de rezoluție mare pot primi HTTP 413 chiar dacă fișierul comprimat este
+mic.
 Răspunsurile 413 identifică motivul în antetul `X-Upload-Error`.
 `upload_bytes_limit` indică limita fișierului sau a cererii.
 `image_resolution_limit` indică limita de pixeli a formatului.
@@ -69,9 +71,24 @@ Miniatura și previzualizarea sunt generate și încărcate ca variante opționa
 Imaginea Docker setează `MALLOC_MMAP_THRESHOLD_=131072` la pornirea procesului.
 Acest prag fix ajută glibc să returneze sistemului bufferele mari după fiecare
 procesare, inclusiv când cererile succesive folosesc thread-uri diferite.
+La 512 MiB, folosește un singur worker Uvicorn. Comanda din Dockerfile pornește
+Uvicorn fără `--workers`, deci numărul efectiv este `WEB_CONCURRENCY` dacă
+variabila există în mediul de rulare, cu valoarea implicită 1. Verifică
+`WEB_CONCURRENCY` și eventualele suprascrieri ale comenzii înainte de deploy.
+
+Serverul verifică formatul efectiv detectat de Pillow. Un fișier MPO declarat
+`image/jpeg` primește HTTP 400. La imaginile animate, verificarea se limitează
+la cadrul decodat pentru variante. Pentru PNG se aplică verificările făcute
+de Pillow la deschidere și decodare. Variantele JPEG sunt RGB, iar originalul
+își păstrează transparența.
 
 Dacă salvarea rămâne neconfirmată, fișierul rămâne disponibil pe pagina
 evenimentului. Folosește **Actualizează galeria** înainte de a reîncerca.
+Refresh-ul cerut în timpul unei listări se execută după cererea activă.
+Actualizarea afișează starea listei și păstrează posibilitatea de verificare
+până la confirmarea sau eliminarea explicită a fișierului. Confirmarea
+uploadului cere un `media.id` în forma UUID canonică pe care Supabase o
+returnează pentru coloana PostgreSQL `public.media.id`.
 
 Benchmarkul folosește imagini sintetice și înlocuiește apelurile către
 Supabase și Drive. Pentru a-l rula în Linux cu limita de memorie folosită la
