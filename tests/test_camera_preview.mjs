@@ -62,7 +62,8 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
         'photoSelection', 'uploadProgress', 'uploadProgressBar',
         'uploadProgressPercent', 'uploadProgressLabel', 'selectedPhotoModal',
         'selectedPhotoPreviewImage', 'galleryModal', 'btnRecord', 'btnCapture',
-        'btnFlip', 'btnUploadFromGallery'
+        'btnFlip', 'btnUploadFromGallery', 'galleryGrid', 'galleryEmpty',
+        'galleryMessage', 'btnLoadMore', 'btnRefreshGallery'
     ]
     const elements = Object.fromEntries(ids.map(id => [id, element()]))
     elements.cameraCanvas.getBoundingClientRect = () => ({ width: 398, height: 531 })
@@ -151,6 +152,249 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
 async function tick() { await new Promise(resolve => setImmediate(resolve)) }
 
 let lifecycleFixture = 0
+
+async function postUploadFixture(t) {
+    const cameraRequests = []
+    const page = setup(constraints => new Promise((resolve, reject) => {
+        cameraRequests.push({ audio: constraints.audio, resolve, reject })
+    }))
+    const originals = { fetch, XMLHttpRequest: globalThis.XMLHttpRequest, ImageCapture: globalThis.ImageCapture }
+    t.after(() => {
+        page.restore()
+        Object.assign(globalThis, originals)
+    })
+
+    const media = { id: 'eaa7df25-8f72-4561-ae47-05bb65a18cb8', content_type: 'image/jpeg' }
+    let galleryLoads = 0
+    let saved = false
+    let xhr
+    globalThis.window.EVENT_SLUG = 'test-event'
+    globalThis.window.ImageCapture = true
+    globalThis.ImageCapture = class {
+        async getPhotoCapabilities() { return {} }
+        async takePhoto() { return new Blob(['photo'], { type: 'image/jpeg' }) }
+    }
+    globalThis.fetch = async () => {
+        galleryLoads++
+        return {
+            ok: true,
+            json: async () => ({
+                items: saved ? [media] : [],
+                pagination: { limit: 30, offset: 0, has_more: false, next_offset: null }
+            })
+        }
+    }
+    globalThis.XMLHttpRequest = class {
+        upload = {}
+        open() {}
+        send(form) {
+            this.file = form.get('file')
+            xhr = this
+        }
+    }
+
+    const readyCamera = async (index, source) => {
+        cameraRequests[index].resolve(source)
+        await tick()
+        page.ready()
+        await tick()
+    }
+    await import(`../static/js/app.js?post-upload=${++lifecycleFixture}`)
+    const initial = stream('initial', 'environment')
+    await readyCamera(0, initial)
+    assert.equal(state.stream, initial)
+    const [capture] = page.elements.btnCapture.emit('click')
+    await capture
+    const photo = state.capturedFile
+    assert.ok(photo)
+    assert.equal(initial.track.stopped, true)
+    const [upload] = page.elements.btnSend.emit('click')
+    assert.equal(xhr.file, photo)
+
+    const respond = async (status = 200) => {
+        saved = status === 200
+        xhr.status = status
+        xhr.responseText = saved ? JSON.stringify({ success: true, media }) : '{}'
+        xhr.onload()
+        await tick()
+    }
+    return { page, cameraRequests, readyCamera, photo, upload, respond, galleryLoads: () => galleryLoads }
+}
+
+test('confirmed upload restores preview when its pending camera request was interrupted by backgrounding', async t => {
+    const fixture = await postUploadFixture(t)
+    const { page, cameraRequests, readyCamera, upload, respond } = fixture
+    await respond()
+    assert.equal(state.capturedFile, null)
+    assert.equal(document.body.classList.contains('uploading'), true)
+    assert.deepEqual(cameraRequests.map(request => request.audio), [false, false])
+
+    await page.visibility(true)
+    const returning = page.visibility(false)
+    await tick()
+    assert.equal(cameraRequests.length, 2)
+    await returning
+    assert.equal(document.body.classList.contains('uploading'), true)
+
+    const abandoned = stream('abandoned', 'environment')
+    cameraRequests[1].resolve(abandoned)
+    await tick()
+    assert.equal(abandoned.track.stopped, true)
+    assert.equal(document.body.classList.contains('uploading'), false)
+    assert.deepEqual(cameraRequests.map(request => request.audio), [false, false, false])
+
+    const restored = stream('restored', 'environment')
+    await readyCamera(2, restored)
+    await upload
+    assert.equal(fixture.galleryLoads(), 2)
+    assert.equal(state.stream, restored)
+    assert.equal(restored.track.stopped, false)
+    const [capture] = page.elements.btnCapture.emit('click')
+    await capture
+    assert.ok(state.capturedFile)
+    assert.notEqual(state.capturedFile, fixture.photo)
+    assert.equal(restored.track.stopped, true)
+    assert.doesNotMatch(page.elements.message.textContent, /Camera nu este disponibilă/)
+})
+
+test('confirmed upload with a visible page reuses the active preview on foreground notification', async t => {
+    const { page, cameraRequests, readyCamera, upload, respond } = await postUploadFixture(t)
+    await respond()
+    const restarted = stream('restarted', 'environment')
+    await readyCamera(1, restarted)
+    await upload
+
+    const foreground = page.visibility(false)
+    await tick()
+    assert.equal(cameraRequests.length, 2)
+    await foreground
+    assert.equal(state.stream, restarted)
+    assert.equal(state.capturedFile, null)
+    assert.equal(restarted.track.stopped, false)
+})
+
+test('post-upload camera request that settles while hidden waits for a later return', async t => {
+    const { page, cameraRequests, readyCamera, upload, respond } = await postUploadFixture(t)
+    await respond()
+    await page.visibility(true)
+    const abandoned = stream('abandoned in background', 'environment')
+    cameraRequests[1].resolve(abandoned)
+    await upload
+    assert.equal(abandoned.track.stopped, true)
+    assert.equal(cameraRequests.length, 2)
+    assert.equal(state.stream, null)
+    assert.equal(state.capturedFile, null)
+
+    const returning = page.visibility(false)
+    const restored = stream('restored on return', 'environment')
+    await readyCamera(2, restored)
+    await returning
+    assert.equal(state.stream, restored)
+    assert.equal(cameraRequests.length, 3)
+})
+
+test('unconfirmed upload across visibility changes keeps the capture and does not restart the camera', async t => {
+    const { page, cameraRequests, upload, respond, photo, galleryLoads } = await postUploadFixture(t)
+    const preview = page.elements.preview.src
+    await page.visibility(true)
+    await page.visibility(false)
+    await respond(503)
+    await upload
+
+    assert.equal(cameraRequests.length, 1)
+    assert.equal(state.capturedFile, photo)
+    assert.equal(state.unconfirmedUploads.has(photo), true)
+    assert.equal(page.elements.preview.src, preview)
+    assert.equal(galleryLoads(), 1)
+})
+
+test('interrupted post-upload restart preserves a newer capture', async t => {
+    const { page, cameraRequests, upload, respond, photo } = await postUploadFixture(t)
+    await respond()
+    await page.visibility(true)
+    await page.visibility(false)
+    const current = new File(['new capture'], 'new.jpg', { type: 'image/jpeg' })
+    state.capturedFile = current
+    document.body.classList.add('capture-ready')
+    page.elements.preview.src = 'blob:new-capture'
+    const abandoned = stream('abandoned', 'environment')
+    cameraRequests[1].resolve(abandoned)
+    await upload
+
+    assert.equal(abandoned.track.stopped, true)
+    assert.equal(cameraRequests.length, 2)
+    assert.equal(state.capturedFile, current)
+    assert.notEqual(state.capturedFile, photo)
+    assert.equal(page.elements.preview.src, 'blob:new-capture')
+})
+
+test('interrupted post-upload restart leaves a newer camera request alone', async t => {
+    for (const outcome of ['pending', 'ready', 'unavailable']) {
+        await t.test(outcome, async t => {
+            const { page, cameraRequests, readyCamera, upload, respond } = await postUploadFixture(t)
+            await respond()
+            await page.visibility(true)
+            await page.visibility(false)
+            const newerRequest = startCamera()
+            const newerStream = stream('newer', 'environment')
+            if (outcome === 'ready') {
+                await readyCamera(2, newerStream)
+                await newerRequest
+            } else if (outcome === 'unavailable') {
+                cameraRequests[2].reject(new Error('Cameră mai nouă indisponibilă'))
+                await newerRequest
+            }
+
+            const abandoned = stream('abandoned', 'environment')
+            cameraRequests[1].resolve(abandoned)
+            await upload
+            assert.equal(abandoned.track.stopped, true)
+            assert.equal(cameraRequests.length, 3)
+            if (outcome === 'pending') {
+                assert.equal(state.stream, null)
+                await readyCamera(2, newerStream)
+                await newerRequest
+            }
+            if (outcome === 'unavailable') {
+                assert.equal(state.stream, null)
+                assert.match(page.elements.message.textContent, /Cameră mai nouă indisponibilă/)
+            } else {
+                assert.equal(state.stream, newerStream)
+                assert.equal(newerStream.track.stopped, false)
+            }
+        })
+    }
+})
+
+test('camera failures after confirmation preserve the upload and do not cause retry loops', async t => {
+    for (const stage of ['permission denied on restart', 'hardware unavailable during restoration']) {
+        await t.test(stage, async t => {
+            const { page, cameraRequests, upload, respond, galleryLoads } = await postUploadFixture(t)
+            await respond()
+            if (stage === 'permission denied on restart') {
+                cameraRequests[1].reject(new DOMException('Permission denied', 'NotAllowedError'))
+            } else {
+                await page.visibility(true)
+                await page.visibility(false)
+                const abandoned = stream('abandoned', 'environment')
+                cameraRequests[1].resolve(abandoned)
+                await tick()
+                assert.equal(abandoned.track.stopped, true)
+                cameraRequests[2].reject(new DOMException('Camera unavailable', 'NotReadableError'))
+            }
+            await upload
+            await tick()
+            assert.equal(cameraRequests.length, stage === 'permission denied on restart' ? 2 : 3)
+            assert.equal(state.stream, null)
+            assert.equal(state.capturedFile, null)
+            assert.equal(state.unconfirmedUploads.size, 0)
+            assert.equal(galleryLoads(), 2)
+            assert.equal(page.elements.galleryGrid.children.length, 1)
+            assert.match(page.elements.message.textContent, /Nu am putut accesa camera/)
+            assert.equal(document.body.classList.contains('uploading'), false)
+        })
+    }
+})
 
 async function recordingStartupFixture(t) {
     const sources = ['initial', 'delayed recording', 'restored'].map(id => stream(id, 'environment'))

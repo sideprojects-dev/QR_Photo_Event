@@ -1,5 +1,5 @@
 import { state } from './state.js?v=8'
-import { startCamera } from './camera.js?v=19'
+import { cameraStartOutcome, restoreCameraPreview, startCamera } from './camera.js?v=19'
 import { loadGallery, setGalleryRecovery } from './gallery.js?v=12'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
@@ -83,6 +83,7 @@ export async function sendFile() {
         sentFile
     )
 
+    let cameraRestart
     try {
         const result =
             await uploadWithProgress(
@@ -137,7 +138,7 @@ export async function sendFile() {
             'Fișier încărcat cu succes.'
 
         resetCapturedMedia()
-        await startCamera()
+        cameraRestart = await startCamera()
         void loadGallery(true)
 
     } finally {
@@ -147,6 +148,11 @@ export async function sendFile() {
         updateSendButton()
         retakeButton.disabled = false
         galleryButton.disabled = false
+    }
+
+    // Returning to the foreground can have skipped restoration while the upload was still active.
+    if (cameraRestart && cameraStartOutcome(cameraRestart) === 'cancelled') {
+        await restoreCameraPreview()
     }
 }
 

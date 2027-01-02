@@ -16,7 +16,7 @@ import {
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=20'
+} from './upload.js?v=21'
 
 import {
     openGalleryPicker,
