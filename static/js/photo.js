@@ -1,5 +1,5 @@
-import { state } from './state.js?v=7'
-import { stopCamera } from './camera.js?v=17'
+import { state } from './state.js?v=8'
+import { stopCamera } from './camera.js?v=18'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 
 export async function takePhoto() {

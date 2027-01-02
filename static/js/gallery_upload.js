@@ -1,6 +1,7 @@
-import { state } from './state.js?v=7'
-import { startCamera, stopCamera } from './camera.js?v=17'
-import { showVideoPreview } from './video.js?v=16'
+import { state } from './state.js?v=8'
+import { startCamera, stopCamera } from './camera.js?v=18'
+import { showVideoPreview } from './video.js?v=17'
+import { setGalleryRecovery } from './gallery.js?v=11'
 import {
     createSelectionPreviewUrl,
     revokeSelectionPreviewUrl,
@@ -298,6 +299,7 @@ export function markSelectedPhotoUploaded(photo) {
     if (enlargedPhotoId === photo.id) closeSelectedPhotoPreview()
     revokeSelectionPreviewUrl(photo.previewUrl)
     photo.previewUrl = null
+    setGalleryRecovery(photo.file, false)
     photo.file = null
     photo.status = 'success'
     photo.progress = 100
@@ -307,6 +309,7 @@ export function markSelectedPhotoUploaded(photo) {
 export function clearSelectedPhotos() {
     closeSelectedPhotoPreview()
     clearSelectionPreviewUrls()
+    for (const photo of state.selectedPhotos) setGalleryRecovery(photo.file, false)
     state.selectedPhotos = []
     document.getElementById('photoSelectionGrid').replaceChildren()
     document.getElementById('photoSelection').hidden = true
@@ -323,6 +326,7 @@ export async function removeSelectedPhoto(id) {
     const index = state.selectedPhotos.findIndex(photo => photo.id === id)
     if (index < 0) return
     const [photo] = state.selectedPhotos.splice(index, 1)
+    setGalleryRecovery(photo.file, false)
     if (enlargedPhotoId === photo.id) closeSelectedPhotoPreview()
     revokeSelectionPreviewUrl(photo.previewUrl)
     if (state.selectedPhotos.length) {

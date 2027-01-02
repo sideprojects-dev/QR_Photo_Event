@@ -1,4 +1,4 @@
-import { state } from './state.js?v=7'
+import { state } from './state.js?v=8'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
 
@@ -8,65 +8,69 @@ let firstThumbnailStarted = null
 let firstThumbnailMeasured = false
 let firstThumbnailFramePending = false
 let galleryLoadId = 0
+let activeLoad = null
+let pendingRefresh = false
+let reportRefresh = false
 
-export async function loadGallery(
-    reset = false
-) {
-    const eventSlug =
-        window.EVENT_SLUG
+export function setGalleryRecovery(file, unresolved) {
+    if (unresolved) state.unconfirmedUploads.add(file)
+    else state.unconfirmedUploads.delete(file)
+    const button = document.getElementById('btnRefreshGallery')
+    if (button) button.hidden = state.unconfirmedUploads.size === 0
+}
 
-    if (
-        !eventSlug ||
-        state.galleryLoading
-    ) {
-        return
+export function refreshGallery() {
+    return loadGallery(true, true)
+}
+
+export function loadGallery(reset = false, reportResult = false) {
+    const eventSlug = window.EVENT_SLUG
+    const grid = document.getElementById('galleryGrid')
+    const emptyState = document.getElementById('galleryEmpty')
+    const message = document.getElementById('galleryMessage')
+    const loadMoreButton = document.getElementById('btnLoadMore')
+    if (!eventSlug || !grid || !emptyState || !message || !loadMoreButton) return
+
+    reportRefresh ||= reportResult
+    if (activeLoad) {
+        if (reset) {
+            pendingRefresh = true
+            emptyState.style.display = 'none'
+            message.textContent = 'Galeria se va actualiza după solicitarea în curs…'
+        }
+        return activeLoad
     }
 
-    const grid =
-        document.getElementById(
-            'galleryGrid'
-        )
+    state.galleryLoading = true
+    loadMoreButton.disabled = true
+    activeLoad = (async () => {
+        try {
+            do {
+                pendingRefresh = false
+                await loadGalleryPage(eventSlug, reset, { grid, emptyState, message, loadMoreButton })
+                reset = true
+            } while (pendingRefresh)
+        } finally {
+            activeLoad = null
+            reportRefresh = false
+            state.galleryLoading = false
+            loadMoreButton.disabled = false
+        }
+    })()
+    return activeLoad
+}
 
-    const emptyState =
-        document.getElementById(
-            'galleryEmpty'
-        )
-
-    const message =
-        document.getElementById(
-            'galleryMessage'
-        )
-
-    const loadMoreButton =
-        document.getElementById(
-            'btnLoadMore'
-        )
-
-    if (
-        !grid ||
-        !emptyState ||
-        !message ||
-        !loadMoreButton
-    ) {
-        return
-    }
-
+async function loadGalleryPage(eventSlug, reset, { grid, emptyState, message, loadMoreButton }) {
+    const offset = reset ? 0 : state.galleryOffset
     if (reset) {
         galleryLoadId += 1
         firstThumbnailStarted = perfStart()
         firstThumbnailMeasured = false
         firstThumbnailFramePending = false
         perfRecord('gallery_start', firstThumbnailStarted)
-        state.galleryOffset = 0
-        state.galleryHasMore = false
-        grid.innerHTML = ''
-        loadedItems = []
+        emptyState.style.display = 'none'
     }
-
-    state.galleryLoading = true
-    loadMoreButton.disabled = true
-    message.textContent =
-        'Se încarcă galeria...'
+    message.textContent = reset && reportRefresh ? 'Se actualizează galeria…' : 'Se încarcă galeria...'
 
     const listStarted = perfStart()
     let listMeasured = false
@@ -80,7 +84,7 @@ export async function loadGallery(
                 }/media?limit=${
                     state.galleryPageSize
                 }&offset=${
-                    state.galleryOffset
+                    offset
                 }`)
             )
 
@@ -88,6 +92,8 @@ export async function loadGallery(
             await response.json()
         perfRecord('gallery_list_request', listStarted, response.ok ? 'ok' : 'http_error')
         listMeasured = true
+
+        if (pendingRefresh) return
 
         if (!response.ok) {
             throw new Error(
@@ -102,6 +108,10 @@ export async function loadGallery(
                 ? data.items
                 : []
 
+        if (reset) {
+            grid.innerHTML = ''
+            loadedItems = []
+        }
         renderGalleryItems(items, galleryLoadId)
 
         state.galleryHasMore =
@@ -112,7 +122,7 @@ export async function loadGallery(
         state.galleryOffset =
             data.pagination?.next_offset ??
             (
-                state.galleryOffset +
+                offset +
                 items.length
             )
 
@@ -126,20 +136,16 @@ export async function loadGallery(
                 ? 'block'
                 : 'none'
 
-        message.textContent = ''
+        message.textContent = reset && reportRefresh ? 'Galeria a fost actualizată.' : ''
 
     } catch (err) {
         if (!listMeasured) perfRecord('gallery_list_request', listStarted, 'error')
-        message.textContent =
-            'Nu am putut încărca galeria: ' +
-            err.message
-
+        if (pendingRefresh) return
+        message.textContent = reset && (reportRefresh || loadedItems.length)
+            ? 'Galeria nu a putut fi actualizată. Lista poate fi veche. Încearcă din nou.'
+            : 'Nu am putut încărca galeria. Încearcă din nou.'
         loadMoreButton.style.display =
             'none'
-
-    } finally {
-        state.galleryLoading = false
-        loadMoreButton.disabled = false
     }
 }
 

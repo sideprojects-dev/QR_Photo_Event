@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { state } from '../static/js/state.js?v=7'
+import { state } from '../static/js/state.js?v=8'
 import {
     handleGalleryFileChange,
     openGalleryPicker,
@@ -15,8 +15,9 @@ import {
     clearSelectionPreviewUrls,
     replacePreviewObjectUrl
 } from '../static/js/preview_urls.js?v=2'
-import { startCamera } from '../static/js/camera.js?v=17'
+import { startCamera } from '../static/js/camera.js?v=18'
 import { takePhoto } from '../static/js/photo.js'
+import { loadGallery, refreshGallery } from '../static/js/gallery.js?v=11'
 
 const MEDIA_ID = 'eaa7df25-8f72-4561-ae47-05bb65a18cb8'
 const CONFIRMED = JSON.stringify({ success: true, media: { id: MEDIA_ID } })
@@ -111,6 +112,7 @@ function mockPage() {
             clearSelectionPreviewUrls()
             state.capturedFile = null
             state.selectedPhotos = []
+            state.unconfirmedUploads.clear()
             state.stream = null
             state.isRecording = false
             globalThis.document = originalDocument
@@ -213,6 +215,83 @@ test('confirmation clears only the file sent, even if a different media preview 
     } finally {
         page.restore()
         Object.assign(globalThis, originals)
+    }
+})
+
+test('a confirmed upload queues a refresh behind an active gallery request', async () => {
+    const page = mockPage()
+    const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest }
+    const first = deferred()
+    const requests = []
+    globalThis.window = { EVENT_SLUG: 'event' }
+    globalThis.fetch = url => {
+        requests.push(url)
+        if (requests.length === 1) return first.promise
+        return Promise.resolve({ ok: true, json: async () => ({ items: [] }) })
+    }
+    globalThis.XMLHttpRequest = class {
+        upload = {}
+        open() {}
+        send() {
+            this.status = 200
+            this.responseText = CONFIRMED
+            this.onload()
+        }
+    }
+    try {
+        state.capturedFile = selectedFile('photo.jpg', 'image/jpeg')
+        const loading = loadGallery(true)
+        await sendFile()
+        assert.equal(requests.length, 1)
+        assert.equal(page.classes.has('uploading'), false)
+        first.resolve({ ok: true, json: async () => ({ items: [] }) })
+        await loading
+        assert.equal(requests.length, 2)
+        assert.ok(requests.every(url => new URLSearchParams(url.split('?')[1]).get('offset') === '0'))
+    } finally {
+        page.restore()
+        Object.assign(globalThis, originals)
+    }
+})
+
+test('manual refresh leaves a 503 capture unresolved until confirmation or explicit discard', async t => {
+    for (const action of ['confirm', 'discard']) {
+        await t.test(action, async () => {
+            const page = mockPage()
+            const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest }
+            const photo = selectedFile('photo.jpg', 'image/jpeg')
+            let uploads = 0
+            globalThis.window = { EVENT_SLUG: 'event' }
+            globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
+            globalThis.XMLHttpRequest = class {
+                upload = {}
+                open() {}
+                send() {
+                    this.status = ++uploads === 1 ? 503 : 200
+                    this.responseText = CONFIRMED
+                    this.onload()
+                }
+            }
+            try {
+                state.capturedFile = photo
+                await sendFile()
+                assert.equal(page.elements.btnRefreshGallery.hidden, false)
+                await refreshGallery()
+                assert.equal(page.elements.galleryMessage.textContent, 'Galeria a fost actualizată.')
+                assert.equal(page.elements.btnRefreshGallery.hidden, false)
+                assert.equal(state.capturedFile, photo)
+                assert.equal(uploads, 1)
+                if (action === 'confirm') {
+                    await sendFile()
+                    await loadGallery()
+                } else await retakeCapture()
+                assert.equal(state.capturedFile, null)
+                assert.equal(page.elements.btnRefreshGallery.hidden, true)
+            } finally {
+                page.restore()
+                Object.assign(globalThis, originals)
+            }
+        })
     }
 })
 
@@ -431,6 +510,7 @@ test('batch upload retains uncertain and rejected photos and retries only pendin
         [200, '{}'],
         [422, '{}'],
         [200, CONFIRMED],
+        [503, '{}'],
         [200, CONFIRMED],
         [200, CONFIRMED]
     ]
@@ -496,10 +576,17 @@ test('batch upload retains uncertain and rejected photos and retries only pendin
         await sendFile()
         assert.equal(requests.length, 6)
         assert.deepEqual(requests.slice(4).map(request => request.name), [files[1].name, files[2].name])
+        assert.equal(state.selectedPhotos[1].file, files[1])
+        assert.equal(page.elements.btnRefreshGallery.hidden, false)
+
+        await sendFile()
+        assert.equal(requests.length, 7)
+        assert.equal(requests[6].name, files[1].name)
         assert.ok(state.selectedPhotos.every(photo => photo.status === 'success'))
         assert.ok(state.selectedPhotos.every(photo => photo.file === null))
         assert.equal(page.elements.btnSend.disabled, true)
-        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-4', 'blob:test-2', 'blob:test-3'])
+        assert.equal(page.elements.btnRefreshGallery.hidden, true)
+        assert.deepEqual(page.revoked, ['blob:test-1', 'blob:test-4', 'blob:test-3', 'blob:test-2'])
 
         await retakeCapture()
         assert.equal(state.selectedPhotos.length, 0)

@@ -1,6 +1,6 @@
-import { state } from './state.js?v=7'
-import { startCamera } from './camera.js?v=17'
-import { loadGallery } from './gallery.js?v=10'
+import { state } from './state.js?v=8'
+import { startCamera } from './camera.js?v=18'
+import { loadGallery, setGalleryRecovery } from './gallery.js?v=11'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
@@ -9,7 +9,7 @@ import {
     markSelectedPhotoUploaded,
     renderSelectedPhotos,
     updateSelectedPhotoStatus
-} from './gallery_upload.js?v=5'
+} from './gallery_upload.js?v=6'
 
 const CHECK_GALLERY = 'Actualizează galeria înainte de a reîncerca. Fișierul poate fi deja salvat.'
 const UNCONFIRMED_MESSAGE = `Salvarea nu a putut fi confirmată. ${CHECK_GALLERY}`
@@ -97,15 +97,18 @@ export async function sendFile() {
             )
 
         if (state.capturedFile !== sentFile) {
-            if (result.outcome === 'confirmed') await loadGallery(true)
+            if (result.outcome === 'confirmed') void loadGallery(true)
             return
         }
 
         if (result.outcome !== 'confirmed') {
             const uncertain = result.outcome === 'uncertain'
-            if (uncertain) showGalleryRefresh()
+            if (uncertain) setGalleryRecovery(sentFile, true)
             message.hidden = false
             message.textContent = result.message
+            if (!uncertain && state.unconfirmedUploads.has(sentFile)) {
+                message.textContent += ` ${CHECK_GALLERY}`
+            }
             sendButton.disabled = false
             retakeButton.disabled = false
             showUploadProgress(
@@ -127,7 +130,7 @@ export async function sendFile() {
 
         resetCapturedMedia()
         await startCamera()
-        await loadGallery(true)
+        void loadGallery(true)
 
     } finally {
         document.body.classList.remove(
@@ -190,7 +193,8 @@ async function sendSelectedPhotos(eventSlug, message) {
                     continue
                 }
 
-                photo.status = result.outcome === 'uncertain' ? 'uncertain' : 'error'
+                if (result.outcome === 'uncertain') setGalleryRecovery(photo.file, true)
+                photo.status = state.unconfirmedUploads.has(photo.file) ? 'uncertain' : 'error'
                 photo.error = result.message
                 if (photo.status === 'uncertain') uncertain++
                 else rejected++
@@ -208,10 +212,9 @@ async function sendSelectedPhotos(eventSlug, message) {
             : `${succeeded} fotografii încărcate cu succes.`
         if (uncertain) {
             message.textContent += ` ${CHECK_GALLERY}`
-            showGalleryRefresh()
         }
         showUploadProgress(100, uncertain || rejected ? 'Încărcare finalizată parțial' : 'Gata')
-        if (succeeded) await loadGallery(true)
+        if (succeeded) void loadGallery(true)
     } finally {
         document.body.classList.remove('uploading')
         galleryButton.disabled = false
@@ -220,11 +223,6 @@ async function sendSelectedPhotos(eventSlug, message) {
         sendButton.textContent = uncertain || rejected ? 'Reîncearcă' : 'Trimite'
         renderSelectedPhotos()
     }
-}
-
-function showGalleryRefresh() {
-    const button = document.getElementById('btnRefreshGallery')
-    if (button) button.hidden = false
 }
 
 function uploadResponse(status, responseText) {
@@ -428,6 +426,7 @@ function hideUploadProgress() {
 }
 
 function resetCapturedMedia() {
+    setGalleryRecovery(state.capturedFile, false)
     state.capturedFile = null
     state.recordedChunks = []
     clearSelectedPhotos()

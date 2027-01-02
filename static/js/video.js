@@ -1,8 +1,8 @@
-import { state } from './state.js?v=7'
+import { state } from './state.js?v=8'
 import {
     startCamera,
     stopCamera
-} from './camera.js?v=17'
+} from './camera.js?v=18'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 import { createMirroredVideoStream } from './mirrored_video.js?v=1'
 

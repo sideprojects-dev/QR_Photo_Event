@@ -7,6 +7,7 @@ export const state = {
     photoCapture: null,
     videoStarting: false,
     selectedPhotos: [],
+    unconfirmedUploads: new Set(),
     isRecording: false,
     selectedCameraId: null,
     availableCameras: [],

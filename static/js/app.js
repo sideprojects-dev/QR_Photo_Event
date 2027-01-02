@@ -1,34 +1,35 @@
-import { state } from './state.js?v=7'
+import { state } from './state.js?v=8'
 import {
     startCamera,
     stopCamera,
     flipCamera
-} from './camera.js?v=17'
+} from './camera.js?v=18'
 
-import { takePhoto } from './photo.js?v=16'
+import { takePhoto } from './photo.js?v=17'
 
 import {
     toggleVideo,
     stopRecordingForBackground
-} from './video.js?v=16'
+} from './video.js?v=17'
 
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=17'
+} from './upload.js?v=18'
 
 import {
     openGalleryPicker,
     handleGalleryFileChange,
     bindSelectedPhotoPreviewEvents
-} from './gallery_upload.js?v=5'
+} from './gallery_upload.js?v=6'
 
 import {
     loadGallery,
     loadMoreGallery,
+    refreshGallery,
     closeGalleryModal,
     bindGalleryModalEvents
-} from './gallery.js?v=10'
+} from './gallery.js?v=11'
 
 function bindControls() {
     document.getElementById(
@@ -89,7 +90,7 @@ function bindControls() {
 
     document.getElementById('btnRefreshGallery')?.addEventListener(
         'click',
-        () => loadGallery(true)
+        refreshGallery
     )
 
     document.getElementById(
