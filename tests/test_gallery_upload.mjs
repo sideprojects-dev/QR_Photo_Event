@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { state } from '../static/js/state.js?v=6'
+import { state } from '../static/js/state.js?v=7'
 import {
     handleGalleryFileChange,
     openGalleryPicker,
@@ -15,7 +15,17 @@ import {
     clearSelectionPreviewUrls,
     replacePreviewObjectUrl
 } from '../static/js/preview_urls.js?v=2'
-import { startCamera } from '../static/js/camera.js?v=16'
+import { startCamera } from '../static/js/camera.js?v=17'
+import { takePhoto } from '../static/js/photo.js'
+
+const MEDIA_ID = 'eaa7df25-8f72-4561-ae47-05bb65a18cb8'
+const CONFIRMED = JSON.stringify({ success: true, media: { id: MEDIA_ID } })
+
+function deferred() {
+    let resolve
+    const promise = new Promise(complete => { resolve = complete })
+    return { promise, resolve }
+}
 
 function selectedFile(name, type, size = 1024) {
     return new File([new Uint8Array(size)], name, { type })
@@ -108,6 +118,103 @@ function mockPage() {
         }
     }
 }
+
+test('a late second shutter click can neither replace a 503 capture nor be cleared by its upload', async t => {
+    for (const status of [503, 200]) {
+        await t.test(`HTTP ${status}`, async () => {
+            const page = mockPage()
+            const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest,
+                ImageCapture: globalThis.ImageCapture }
+            const frames = [deferred(), deferred()]
+            let started = 0
+            let request
+            const track = { stop() {} }
+            state.stream = { getTracks: () => [track], getVideoTracks: () => [track] }
+            globalThis.window = { EVENT_SLUG: 'event', ImageCapture: true }
+            globalThis.ImageCapture = class {
+                async getPhotoCapabilities() { return {} }
+                takePhoto() { return frames[started++].promise }
+            }
+            globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
+            globalThis.XMLHttpRequest = class {
+                upload = {}
+                open() {}
+                send(form) { request = { file: form.get('file'), xhr: this } }
+            }
+            const respond = () => {
+                request.xhr.status = status
+                request.xhr.responseText = CONFIRMED
+                request.xhr.onload()
+            }
+            try {
+                const first = takePhoto()
+                const late = takePhoto()
+                frames[0].resolve(new Blob(['first'], { type: 'image/jpeg' }))
+                await first
+                const upload = sendFile()
+                assert.equal(request.file, state.capturedFile)
+                if (status === 503) {
+                    respond()
+                    await upload
+                }
+                frames[1].resolve(new Blob(['second'], { type: 'image/jpeg' }))
+                await late
+                const currentBeforeConfirmation = state.capturedFile
+                if (status === 200) {
+                    respond()
+                    await upload
+                    assert.equal(state.capturedFile,
+                        currentBeforeConfirmation === request.file ? null : currentBeforeConfirmation)
+                    assert.equal(currentBeforeConfirmation, request.file)
+                    assert.deepEqual(page.revoked, ['blob:test-1'])
+                } else {
+                    assert.equal(state.capturedFile, request.file)
+                    assert.deepEqual(page.revoked, [])
+                }
+                assert.equal(started, 1)
+            } finally {
+                page.restore()
+                Object.assign(globalThis, originals)
+            }
+        })
+    }
+})
+
+test('confirmation clears only the file sent, even if a different media preview is current', async () => {
+    const page = mockPage()
+    const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest }
+    let xhr
+    const first = selectedFile('first.jpg', 'image/jpeg')
+    const current = selectedFile('current.mp4', 'video/mp4')
+    globalThis.window = { EVENT_SLUG: 'event' }
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
+    globalThis.XMLHttpRequest = class {
+        upload = {}
+        open() {}
+        send(form) {
+            assert.equal(form.get('file'), first)
+            xhr = this
+        }
+    }
+
+    try {
+        state.capturedFile = first
+        const upload = sendFile()
+        state.capturedFile = current
+        page.elements.previewVideo.src = replacePreviewObjectUrl(current)
+        xhr.status = 200
+        xhr.responseText = CONFIRMED
+        xhr.onload()
+        await upload
+        assert.equal(state.capturedFile, current)
+        assert.equal(page.elements.previewVideo.src, 'blob:test-1')
+        assert.deepEqual(page.revoked, [])
+        assert.equal(page.elements.btnSend.disabled, false)
+    } finally {
+        page.restore()
+        Object.assign(globalThis, originals)
+    }
+})
 
 test('gallery selection accepts supported types and enforces size limits', () => {
     for (const [name, type, kind] of [
@@ -320,12 +427,12 @@ test('batch upload retains uncertain and rejected photos and retries only pendin
         selectedFile(name, ['image/jpeg', 'image/png', 'image/webp', 'image/jpeg'][index])
     )
     const responses = [
-        [201, '{"success":true,"media":{"id":1}}'],
+        [201, CONFIRMED],
         [200, '{}'],
         [422, '{}'],
-        [200, '{"success":true,"media":{"id":"media-4"}}'],
-        [200, '{"success":true,"media":{"id":2}}'],
-        [200, '{"success":true,"media":{"id":3}}']
+        [200, CONFIRMED],
+        [200, CONFIRMED],
+        [200, CONFIRMED]
     ]
     const requests = []
     const processingSnapshots = []
@@ -424,7 +531,7 @@ test('429 explains overload and keeps the photo for a manual retry', async () =>
             requests++
             queueMicrotask(() => {
                 this.status = requests === 1 ? 429 : 200
-                this.responseText = '{"success":true,"media":{"id":7}}'
+                this.responseText = CONFIRMED
                 this.onload()
             })
         }
@@ -519,25 +626,27 @@ test('video preview is shown and a failed upload retains the selected file', asy
 
 test('capture is cleared only after an explicit upload confirmation', async t => {
     const cases = [
-        ['valid HTTP 200', 200, '{"success":true,"media":{"id":71}}', 'confirmed'],
-        ['valid HTTP 201', 201, '{"success":true,"media":{"id":"media-72"}}', 'confirmed'],
+        ['valid HTTP 200', 200, CONFIRMED, 'confirmed'],
+        ['valid HTTP 201', 201, CONFIRMED, 'confirmed'],
         ['HTML', 200, '<html>OK</html>', 'uncertain'],
         ['malformed JSON', 200, '{"success":', 'uncertain'],
         ['empty body', 200, '', 'uncertain'],
         ['empty JSON', 200, '{}', 'uncertain'],
         ['JSON null', 200, 'null', 'uncertain'],
-        ['explicit rejection', 200, '{"success":false,"media":{"id":1}}', 'rejected'],
-        ['incorrect success type', 200, '{"success":"true","media":{"id":1}}', 'uncertain'],
+        ['explicit rejection', 200, JSON.stringify({ success: false, media: { id: MEDIA_ID } }), 'rejected'],
+        ['incorrect success type', 200, JSON.stringify({ success: 'true', media: { id: MEDIA_ID } }), 'uncertain'],
         ['missing media', 200, '{"success":true}', 'uncertain'],
         ['missing ID', 200, '{"success":true,"media":{}}', 'uncertain'],
         ['blank ID', 200, '{"success":true,"media":{"id":" "}}', 'uncertain']
     ]
-    for (const id of [null, {}, [], true, 0, 1.5, 9007199254740992, '..', '/']) {
+    for (const id of [null, {}, [], true, 0, 1, 1.5, 9007199254740992, '', '12', '..', '/',
+        'media-72', MEDIA_ID.toUpperCase(), MEDIA_ID.replaceAll('-', ''), `{${MEDIA_ID}}`,
+        `${MEDIA_ID}\n`, MEDIA_ID.replace('e', '\u0000'), MEDIA_ID.replace('e', '\ud800')]) {
         cases.push([`invalid ID ${JSON.stringify(id)}`, 200,
             JSON.stringify({ success: true, media: { id } }), 'uncertain'])
     }
     for (const status of [400, 413, 422, 429, 500, 503]) {
-        cases.push([`HTTP ${status}`, status, '{"success":true,"media":{"id":1}}',
+        cases.push([`HTTP ${status}`, status, CONFIRMED,
             status < 500 ? 'rejected' : 'uncertain'])
     }
     for (const event of ['error', 'abort', 'timeout']) {

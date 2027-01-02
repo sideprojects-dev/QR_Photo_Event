@@ -1,6 +1,6 @@
-import { state } from './state.js?v=6'
-import { startCamera, stopCamera } from './camera.js?v=16'
-import { showVideoPreview } from './video.js?v=15'
+import { state } from './state.js?v=7'
+import { startCamera, stopCamera } from './camera.js?v=17'
+import { showVideoPreview } from './video.js?v=16'
 import {
     createSelectionPreviewUrl,
     revokeSelectionPreviewUrl,
@@ -78,7 +78,7 @@ export function validateGalleryFile(file) {
 
 export function openGalleryPicker() {
     if (
-        state.isRecording ||
+        state.isRecording || state.mediaRecorder || state.videoStarting ||
         state.capturedFile ||
         state.selectedPhotos.length ||
         document.body.classList.contains('uploading')
@@ -98,7 +98,7 @@ export function handleGalleryFileChange(event) {
 
     if (
         files.length === 0 ||
-        state.isRecording ||
+        state.isRecording || state.mediaRecorder || state.videoStarting ||
         state.capturedFile ||
         state.selectedPhotos.length ||
         document.body.classList.contains('uploading')

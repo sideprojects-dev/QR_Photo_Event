@@ -24,7 +24,7 @@ TEST_ENV = {
     "QR_ACCESS_SECRET": "test-secret-with-at-least-32-characters",
 }
 VIDEO = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isom"
-SAVED = {"id": "media-1", "event_id": 7,
+SAVED = {"id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8", "event_id": 7,
          "drive_file_id": "new-drive-id", "content_type": "video/mp4"}
 
 
@@ -69,7 +69,7 @@ class StorageConsistencyTests(unittest.TestCase):
     def test_successful_insert_returns_media_without_cleanup(self):
         response, drive, _, save, lookup = self.upload(save_result=SAVED)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["media"]["id"], "media-1")
+        self.assertEqual(response.json()["media"]["id"], SAVED["id"])
         self.assertEqual(save.call_args.kwargs["event_id"], 7)
         lookup.assert_not_called()
         drive.files.return_value.delete.assert_not_called()
@@ -178,9 +178,8 @@ class StorageConsistencyTests(unittest.TestCase):
         upload_drive.assert_not_called()
 
     def test_saved_record_must_match_event_and_drive_file(self):
-        for row in (None, {"id": 1}, {"id": 1, "event_id": 8,
-                                    "drive_file_id": "new-drive-id"},
-                    {"id": 1, "event_id": 7, "drive_file_id": "old"}):
+        for row in (None, {"id": SAVED["id"]}, dict(SAVED, event_id=8),
+                    dict(SAVED, drive_file_id="old")):
             with self.subTest(row=row):
                 self.assertFalse(media.valid_saved_media(row, 7, "new-drive-id"))
         self.assertTrue(media.valid_saved_media(SAVED, 7, "new-drive-id"))
@@ -189,8 +188,7 @@ class StorageConsistencyTests(unittest.TestCase):
         supabase = Mock()
         insert = supabase.table.return_value.insert.return_value
         for rows, expected in (([SAVED], SAVED), ([], None),
-                               ([{"id": "media-1", "event_id": 8,
-                                  "drive_file_id": "new-drive-id"}], None)):
+                               ([dict(SAVED, event_id=8)], None)):
             with self.subTest(rows=rows):
                 insert.execute.return_value = SimpleNamespace(data=rows)
                 result = media.save_media_record(
@@ -198,6 +196,48 @@ class StorageConsistencyTests(unittest.TestCase):
                     "clip.mp4", "video/mp4", len(VIDEO),
                 )
                 self.assertEqual(result, expected)
+
+    def test_invalid_media_ids_are_never_confirmed_by_insert_or_lookup(self):
+        uuid = SAVED["id"]
+        for media_id in (None, True, {}, [], 1, 2**53, "", " ", "12", uuid.upper(),
+                         uuid.replace("-", ""), f"{{{uuid}}}", f"{uuid}\n",
+                         "bad/path", "/" + uuid[1:], "\x00" + uuid[1:], "\ud800" + uuid[1:]):
+            with self.subTest(media_id=ascii(media_id)):
+                db = Mock()
+                table = db.table.return_value
+                row = dict(SAVED, id=media_id)
+                table.insert.return_value.execute.return_value = SimpleNamespace(data=[row])
+                query = table.select.return_value.eq.return_value.limit.return_value
+                query.execute.return_value = SimpleNamespace(data=[row])
+                self.assertIsNone(media.save_media_record(
+                    db, 7, "new-drive-id", None, None, "clip.mp4", "video/mp4", len(VIDEO)
+                ))
+                with self.assertRaises(RuntimeError):
+                    media.find_saved_media(db, 7, "new-drive-id")
+
+    def test_invalid_media_id_in_both_responses_preserves_drive_files(self):
+        db = Mock()
+        table = db.table.return_value
+        rows = SimpleNamespace(data=[dict(SAVED, id=1)])
+        table.insert.return_value.execute.return_value = rows
+        table.select.return_value.eq.return_value.limit.return_value.execute.return_value = rows
+        response, drive, _, _, lookup = self.upload(db=db)
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("success", response.json())
+        lookup.assert_called_once()
+        drive.files.return_value.delete.assert_not_called()
+
+    def test_invalid_insert_id_can_be_reconciled_without_cleanup(self):
+        db = Mock()
+        table = db.table.return_value
+        table.insert.return_value.execute.return_value = SimpleNamespace(data=[dict(SAVED, id=1)])
+        query = table.select.return_value.eq.return_value.limit.return_value
+        query.execute.return_value = SimpleNamespace(data=[SAVED])
+        response, drive, _, _, lookup = self.upload(db=db)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["media"]["id"], SAVED["id"])
+        lookup.assert_called_once()
+        drive.files.return_value.delete.assert_not_called()
 
     def test_read_only_checker_is_scoped_to_one_event(self):
         supabase = Mock()

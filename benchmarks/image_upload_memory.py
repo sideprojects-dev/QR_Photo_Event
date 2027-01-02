@@ -116,7 +116,7 @@ def run(name, path, workers, rounds):
         patch.object(media, "upload_file_to_drive", return_value="original"),
         patch.object(media, "get_or_create_child_folder", return_value="variants"),
         patch.object(media, "upload_bytes_to_drive", return_value="variant"),
-        patch.object(media, "save_media_record", return_value={"id": 1}),
+        patch.object(media, "save_media_record", return_value={"id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8"}),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         base = rss_mib()

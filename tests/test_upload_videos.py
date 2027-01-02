@@ -31,7 +31,7 @@ class VideoUploadTests(unittest.TestCase):
             ),
             patch.object(media, "get_drive_service", return_value=object()) as drive_service,
             patch.object(media, "upload_file_to_drive", return_value="original") as upload_original,
-            patch.object(media, "save_media_record", return_value={"id": 1}),
+            patch.object(media, "save_media_record", return_value={"id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8"}),
             TestClient(app) as client,
         ):
             response = client.post(

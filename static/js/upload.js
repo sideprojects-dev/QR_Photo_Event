@@ -1,6 +1,6 @@
-import { state } from './state.js?v=6'
-import { startCamera } from './camera.js?v=16'
-import { loadGallery } from './gallery.js?v=9'
+import { state } from './state.js?v=7'
+import { startCamera } from './camera.js?v=17'
+import { loadGallery } from './gallery.js?v=10'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
@@ -9,10 +9,11 @@ import {
     markSelectedPhotoUploaded,
     renderSelectedPhotos,
     updateSelectedPhotoStatus
-} from './gallery_upload.js?v=4'
+} from './gallery_upload.js?v=5'
 
 const CHECK_GALLERY = 'Actualizează galeria înainte de a reîncerca. Fișierul poate fi deja salvat.'
 const UNCONFIRMED_MESSAGE = `Salvarea nu a putut fi confirmată. ${CHECK_GALLERY}`
+const MEDIA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export async function sendFile() {
     const pendingPhotos = state.selectedPhotos.some(
@@ -64,11 +65,12 @@ export async function sendFile() {
         'Se pregătește upload-ul...'
     )
 
+    const sentFile = state.capturedFile
     const formData = new FormData()
 
     formData.append(
         'file',
-        state.capturedFile
+        sentFile
     )
 
     try {
@@ -93,6 +95,11 @@ export async function sendFile() {
                     )
                 }
             )
+
+        if (state.capturedFile !== sentFile) {
+            if (result.outcome === 'confirmed') await loadGallery(true)
+            return
+        }
 
         if (result.outcome !== 'confirmed') {
             const uncertain = result.outcome === 'uncertain'
@@ -126,6 +133,8 @@ export async function sendFile() {
         document.body.classList.remove(
             'uploading'
         )
+        sendButton.disabled = false
+        retakeButton.disabled = false
         galleryButton.disabled = false
     }
 }
@@ -228,9 +237,7 @@ function uploadResponse(status, responseText) {
         }
 
         const id = data?.media?.id
-        const validId = typeof id === 'string'
-            ? id.trim().length > 0 && id !== '.' && id !== '..' && !id.includes('/')
-            : Number.isSafeInteger(id) && id !== 0
+        const validId = typeof id === 'string' && id.length === 36 && MEDIA_UUID.test(id)
         if (data?.success === true && validId) return { outcome: 'confirmed', data }
         if (data?.success === false) {
             return { outcome: 'rejected', message: 'Serverul a respins încărcarea.' }
@@ -250,7 +257,7 @@ function uploadResponse(status, responseText) {
 }
 
 export async function retakeCapture() {
-    if (document.body.classList.contains('uploading')) {
+    if (state.mediaRecorder || state.videoStarting || document.body.classList.contains('uploading')) {
         return
     }
 

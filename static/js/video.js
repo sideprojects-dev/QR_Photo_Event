@@ -1,8 +1,8 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=7'
 import {
     startCamera,
     stopCamera
-} from './camera.js?v=16'
+} from './camera.js?v=17'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 import { createMirroredVideoStream } from './mirrored_video.js?v=1'
 
@@ -33,12 +33,20 @@ function getSupportedVideoMimeType() {
 }
 
 export async function toggleVideo() {
-    if (!state.isRecording) {
-        await startRecording()
+    if (state.isRecording) {
+        stopRecording()
         return
     }
 
-    stopRecording()
+    if (state.videoStarting || state.mediaRecorder || state.capturedFile || state.selectedPhotos.length ||
+        document.body.classList.contains('uploading')) return
+
+    state.videoStarting = true
+    try {
+        await startRecording()
+    } finally {
+        state.videoStarting = false
+    }
 }
 
 async function startRecording() {
@@ -286,7 +294,9 @@ function buildRecordedVideo() {
 
     state.recordedChunks = []
     state.mediaRecorder = null
+    state.isRecording = false
     stopMirroredRecording()
+    resetRecordingButtons()
 
     if (blob.size === 0) {
         stopCamera()

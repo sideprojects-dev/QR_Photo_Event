@@ -1,6 +1,7 @@
 import io as io_module
 import logging
 import os
+import re
 import uuid
 import warnings
 from contextlib import ExitStack, closing, nullcontext
@@ -28,6 +29,7 @@ router = APIRouter(tags=["media"])
 logger = logging.getLogger(__name__)
 STREAM_CHUNK_BYTES = 1024 * 1024
 image_processing_slot = BoundedSemaphore(1)
+MEDIA_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 THUMBNAIL_FOLDER_NAME = "_thumbnails"
 PREVIEW_FOLDER_NAME = "_previews"
@@ -103,9 +105,10 @@ def save_media_record(
 
 
 def valid_saved_media(record, event_id, drive_file_id: str) -> bool:
+    media_id = record.get("id") if isinstance(record, dict) else None
     return (
-        isinstance(record, dict)
-        and bool(record.get("id"))
+        isinstance(media_id, str)
+        and MEDIA_UUID.fullmatch(media_id) is not None
         and str(record.get("event_id")) == str(event_id)
         and record.get("drive_file_id") == drive_file_id
     )

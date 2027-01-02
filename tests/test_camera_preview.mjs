@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { state } from '../static/js/state.js?v=6'
-import { coverVideoSize, flipCamera, selectCamera, startCamera, stopCamera } from '../static/js/camera.js?v=16'
+import { state } from '../static/js/state.js?v=7'
+import { coverVideoSize, flipCamera, selectCamera, startCamera, stopCamera } from '../static/js/camera.js?v=17'
 import { retakeCapture } from '../static/js/upload.js'
 import { takePhoto } from '../static/js/photo.js'
+import { toggleVideo } from '../static/js/video.js'
+import { clearPreviewObjectUrl } from '../static/js/preview_urls.js?v=2'
 
 function classes() {
     const values = new Set()
@@ -59,7 +61,8 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
         'galleryFileInput', 'btnSend', 'btnRetake', 'photoSelectionGrid',
         'photoSelection', 'uploadProgress', 'uploadProgressBar',
         'uploadProgressPercent', 'uploadProgressLabel', 'selectedPhotoModal',
-        'selectedPhotoPreviewImage', 'galleryModal'
+        'selectedPhotoPreviewImage', 'galleryModal', 'btnRecord', 'btnCapture',
+        'btnFlip', 'btnUploadFromGallery'
     ]
     const elements = Object.fromEntries(ids.map(id => [id, element()]))
     elements.cameraCanvas.getBoundingClientRect = () => ({ width: 398, height: 531 })
@@ -113,6 +116,8 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
     state.selectedCameraId = null
     state.availableCameras = []
     state.isRecording = false
+    state.mediaRecorder = null
+    state.recordedChunks = []
 
     return {
         elements,
@@ -124,6 +129,7 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
         },
         restore() {
             stopCamera()
+            clearPreviewObjectUrl()
             state.capturedFile = null
             state.selectedPhotos = []
             globalThis.document = oldDocument
@@ -258,6 +264,89 @@ test('camera selection and photography work after the new frame is ready', async
         page.restore()
         if (oldImageCapture === undefined) delete globalThis.ImageCapture
         else globalThis.ImageCapture = oldImageCapture
+    }
+})
+
+test('switching camera or explicitly resetting invalidates an unfinished photo', async t => {
+    for (const [label, change] of [['switch', () => selectCamera('wide')], ['reset', retakeCapture]]) {
+        await t.test(label, async () => {
+            const replacement = stream('wide', 'environment')
+            const page = setup(async () => replacement)
+            const originalCapture = globalThis.ImageCapture
+            let finish
+            globalThis.window.ImageCapture = true
+            globalThis.ImageCapture = class {
+                async getPhotoCapabilities() { return {} }
+                takePhoto() { return new Promise(resolve => { finish = resolve }) }
+            }
+            try {
+                const original = stream('main', 'environment')
+                state.stream = original
+                const photo = takePhoto()
+                await tick()
+                const changing = change()
+                await tick()
+                page.ready()
+                await changing
+                finish(new Blob(['late'], { type: 'image/jpeg' }))
+                await photo
+                assert.equal(original.track.stopped, true)
+                assert.equal(state.capturedFile, null)
+                assert.equal(state.photoCapture, null)
+                assert.equal(state.stream, replacement)
+                assert.equal(replacement.track.stopped, false)
+            } finally {
+                page.restore()
+                globalThis.ImageCapture = originalCapture
+            }
+        })
+    }
+})
+
+test('switching to recording discards a pending photo and protects video finalization', async () => {
+    const page = setup(async () => stream('audio-camera', 'environment'))
+    const originals = { ImageCapture: globalThis.ImageCapture, MediaRecorder: globalThis.MediaRecorder }
+    let finish
+    let shots = 0
+    globalThis.window.ImageCapture = true
+    globalThis.ImageCapture = class {
+        async getPhotoCapabilities() { return {} }
+        takePhoto() {
+            shots++
+            return new Promise(resolve => { finish = resolve })
+        }
+    }
+    globalThis.MediaRecorder = class {
+        static isTypeSupported() { return true }
+        mimeType = 'video/mp4'
+        start() { this.state = 'recording' }
+        stop() { this.state = 'inactive' }
+    }
+    try {
+        state.stream = stream('photo', 'environment')
+        const photo = takePhoto()
+        await tick()
+        const starting = toggleVideo()
+        await takePhoto()
+        await tick()
+        page.ready()
+        await starting
+        finish(new Blob(['late'], { type: 'image/jpeg' }))
+        await photo
+        assert.equal(state.capturedFile, null)
+        assert.equal(state.isRecording, true)
+        const recorder = state.mediaRecorder
+        await toggleVideo()
+        await takePhoto()
+        assert.equal(state.mediaRecorder, recorder)
+        recorder.ondataavailable({ data: new Blob(['video'], { type: 'video/mp4' }) })
+        recorder.onstop()
+        assert.equal(state.capturedFile.type, 'video/mp4')
+        assert.equal(await state.capturedFile.text(), 'video')
+        assert.equal(shots, 1)
+    } finally {
+        page.restore()
+        Object.assign(globalThis, originals)
     }
 })
 

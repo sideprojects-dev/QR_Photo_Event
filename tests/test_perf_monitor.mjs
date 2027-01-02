@@ -76,7 +76,7 @@ test('XHR timings separate upload transfer from server response', async () => {
                 })
             }
         }
-        const { state } = await import('../static/js/state.js?v=6')
+        const { state } = await import('../static/js/state.js?v=7')
         const { sendFile } = await import('../static/js/upload.js?test=metrics')
         state.selectedPhotos = []
         state.capturedFile = new File(['photo'], 'private-photo.jpg', { type: 'image/jpeg' })
@@ -102,7 +102,7 @@ test('XHR timings separate upload transfer from server response', async () => {
         ])
         assert.equal(state.capturedFile.name, 'private-photo.jpg')
     } finally {
-        const { state } = await import('../static/js/state.js?v=6')
+        const { state } = await import('../static/js/state.js?v=7')
         state.capturedFile = null
         globalThis.window = originalWindow
         globalThis.document = originalDocument

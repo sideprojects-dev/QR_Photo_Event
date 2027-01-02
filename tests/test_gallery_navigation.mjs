@@ -7,8 +7,8 @@ import {
     loadGallery,
     navigateGalleryPhoto,
     openGalleryModal
-} from '../static/js/gallery.js?v=9'
-import { state } from '../static/js/state.js?v=6'
+} from '../static/js/gallery.js?v=10'
+import { state } from '../static/js/state.js?v=7'
 
 function element() {
     const classes = new Set()

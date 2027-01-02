@@ -1,4 +1,4 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=7'
 import { isIOSCamera, startCanvasPreview } from './camera_canvas.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
 
@@ -208,7 +208,7 @@ export function renderCameraSelector() {
 }
 
 export async function selectCamera(deviceId) {
-    if (state.isRecording) {
+    if (state.isRecording || state.mediaRecorder || state.videoStarting) {
         document.getElementById('message').textContent =
             'Oprește înregistrarea înainte să schimbi camera.'
         return
@@ -223,6 +223,8 @@ export async function selectCamera(deviceId) {
 }
 
 export function stopCamera() {
+    state.photoCapture?.abort()
+    state.photoCapture = null
     const viewfinder = document.getElementById('viewfinder')
     stopCanvasPreview?.()
     stopCanvasPreview = null
@@ -368,7 +370,7 @@ export async function startCamera({ withAudio = false } = {}) {
 }
 
 export async function flipCamera() {
-    if (state.isRecording) {
+    if (state.isRecording || state.mediaRecorder || state.videoStarting) {
         document.getElementById('message').textContent =
             'Oprește înregistrarea înainte să schimbi camera.'
         return

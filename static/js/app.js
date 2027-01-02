@@ -1,34 +1,34 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=7'
 import {
     startCamera,
     stopCamera,
     flipCamera
-} from './camera.js?v=16'
+} from './camera.js?v=17'
 
-import { takePhoto } from './photo.js?v=15'
+import { takePhoto } from './photo.js?v=16'
 
 import {
     toggleVideo,
     stopRecordingForBackground
-} from './video.js?v=15'
+} from './video.js?v=16'
 
 import {
     sendFile,
     retakeCapture
-} from './upload.js?v=16'
+} from './upload.js?v=17'
 
 import {
     openGalleryPicker,
     handleGalleryFileChange,
     bindSelectedPhotoPreviewEvents
-} from './gallery_upload.js?v=4'
+} from './gallery_upload.js?v=5'
 
 import {
     loadGallery,
     loadMoreGallery,
     closeGalleryModal,
     bindGalleryModalEvents
-} from './gallery.js?v=9'
+} from './gallery.js?v=10'
 
 function bindControls() {
     document.getElementById(
@@ -118,7 +118,7 @@ function bindMediaLifecycle() {
             if (
                 state.capturedFile ||
                 state.selectedPhotos.length ||
-                state.isRecording
+                state.isRecording || state.mediaRecorder || state.videoStarting
             ) {
                 return
             }

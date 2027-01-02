@@ -1,4 +1,4 @@
-import { state } from './state.js?v=6'
+import { state } from './state.js?v=7'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
 

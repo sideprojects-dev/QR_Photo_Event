@@ -24,6 +24,7 @@ TEST_ENV = {
     "GOOGLE_DRIVE_TOKEN_JSON": '{"token":"test-token"}',
     "QR_ACCESS_SECRET": "test-secret-with-at-least-32-characters",
 }
+MEDIA_ID = "eaa7df25-8f72-4561-ae47-05bb65a18cb8"
 
 
 class ImageUploadTests(unittest.TestCase):
@@ -82,7 +83,7 @@ class ImageUploadTests(unittest.TestCase):
             patch.object(media, "get_or_create_child_folder", return_value="variants-folder"),
             patch.object(media, "upload_bytes_to_drive", return_value="variant"),
             patch.object(media, "save_media_record", return_value={
-                "id": 1,
+                "id": MEDIA_ID,
                 "drive_file_id": "private-original-id",
                 "content_type": "image/jpeg",
             }),
@@ -95,7 +96,7 @@ class ImageUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["media"], {
-            "id": 1,
+            "id": MEDIA_ID,
             "content_type": "image/jpeg",
         })
         upload_original.assert_called_once()
@@ -110,7 +111,7 @@ class ImageVariantTests(unittest.TestCase):
         self.enterContext(patch.object(media, "get_supabase", return_value=object()))
         self.enterContext(patch.object(media, "get_event_by_slug", return_value={"id": 7, "folder_id": "event"}))
         self.drive = self.enterContext(patch.object(media, "get_drive_service"))
-        self.save = self.enterContext(patch.object(media, "save_media_record", return_value={"id": 1}))
+        self.save = self.enterContext(patch.object(media, "save_media_record", return_value={"id": MEDIA_ID}))
         self.url = f"/upload/demo?access={event_token(7)}"
 
     @staticmethod

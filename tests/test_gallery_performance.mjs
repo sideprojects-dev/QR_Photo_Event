@@ -60,7 +60,7 @@ async function galleryFixture(t, pages) {
         if (label === 'qr_photo_perf') logs.push(JSON.parse(value))
     }
 
-    const { loadGallery } = await import(`../static/js/gallery.js?v=9&fixture=${++fixtureId}`)
+    const { loadGallery } = await import(`../static/js/gallery.js?v=10&fixture=${++fixtureId}`)
     const firstThumbnailEvents = () => logs.filter(event => event.operation === 'gallery_first_thumbnail')
     return { loadGallery, images, frames, logs, elements, firstThumbnailEvents }
 }

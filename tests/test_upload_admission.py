@@ -136,7 +136,7 @@ class UploadAdmissionTests(unittest.TestCase):
                 patch.object(media, "has_event_access", return_value=True),
                 patch.object(media, "get_drive_service", return_value=object()),
                 patch.object(media, "upload_file_to_drive", side_effect=slow_drive_upload),
-                patch.object(media, "save_media_record", return_value={"id": 1}),
+                patch.object(media, "save_media_record", return_value={"id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8"}),
             ):
                 protected_app = UploadAdmissionMiddleware(
                     app, max_active=1, per_minute=60, burst=3

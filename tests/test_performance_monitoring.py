@@ -59,7 +59,7 @@ class PerformanceMonitoringTests(unittest.TestCase):
             patch.object(media, "get_or_create_child_folder", return_value="variants"),
             patch.object(media, "upload_bytes_to_drive", return_value="variant"),
             patch.object(media, "save_media_record", return_value={
-                "id": 1, "content_type": "image/jpeg"
+                "id": "eaa7df25-8f72-4561-ae47-05bb65a18cb8", "content_type": "image/jpeg"
             }),
             TestClient(app) as client,
         ):
