@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { state } from '../static/js/state.js?v=8'
-import { coverVideoSize, flipCamera, selectCamera, startCamera, stopCamera } from '../static/js/camera.js?v=18'
+import { coverVideoSize, flipCamera, selectCamera, startCamera, stopCamera } from '../static/js/camera.js?v=19'
 import { retakeCapture } from '../static/js/upload.js'
 import { takePhoto } from '../static/js/photo.js'
 import { toggleVideo } from '../static/js/video.js'
@@ -29,7 +29,7 @@ function element() {
             listeners.get(name).add(callback)
         },
         removeEventListener(name, callback) { listeners.get(name)?.delete(callback) },
-        emit(name) { for (const callback of [...(listeners.get(name) || [])]) callback() },
+        emit(name) { return [...(listeners.get(name) || [])].map(callback => callback()) },
         appendChild(child) { this.children.push(child) },
         replaceChildren() { this.children = [] },
         set innerHTML(value) { this.children = [] },
@@ -89,9 +89,11 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
         }
         viewfinder.cancelVideoFrameCallback = () => { viewfinder.frameCallback = null }
     }
+    const documentEvents = element()
     globalThis.document = {
         hidden: false,
         body: { classList: classes() },
+        addEventListener: documentEvents.addEventListener,
         getElementById: id => elements[id],
         querySelector: selector => selector === '.media-frame'
             ? { getBoundingClientRect: () => ({ width: 398, height: 531 }) }
@@ -104,7 +106,7 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
             }
         }
     }
-    globalThis.window = { devicePixelRatio: 1 }
+    globalThis.window = { devicePixelRatio: 1, addEventListener() {} }
     Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         value: { userAgent: ios ? 'iPhone Safari' : 'Desktop', mediaDevices: { getUserMedia, enumerateDevices: async () => [] } }
@@ -118,9 +120,14 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
     state.isRecording = false
     state.mediaRecorder = null
     state.recordedChunks = []
+    state.unconfirmedUploads.clear()
 
     return {
         elements,
+        visibility(hidden) {
+            document.hidden = hidden
+            return Promise.all(documentEvents.emit('visibilitychange'))
+        },
         ready(width = 640, height = 480) {
             viewfinder.readyState = 2
             viewfinder.videoWidth = width
@@ -132,6 +139,7 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
             clearPreviewObjectUrl()
             state.capturedFile = null
             state.selectedPhotos = []
+            state.unconfirmedUploads.clear()
             globalThis.document = oldDocument
             globalThis.window = oldWindow
             if (oldNavigator) Object.defineProperty(globalThis, 'navigator', oldNavigator)
@@ -141,6 +149,144 @@ function setup(getUserMedia, useFrameCallback = false, ios = false) {
 }
 
 async function tick() { await new Promise(resolve => setImmediate(resolve)) }
+
+let lifecycleFixture = 0
+
+async function recordingStartupFixture(t) {
+    const sources = ['initial', 'delayed recording', 'restored'].map(id => stream(id, 'environment'))
+    let resolveRecording
+    let rejectRecording
+    const recordingMedia = new Promise((resolve, reject) => {
+        resolveRecording = resolve
+        rejectRecording = reject
+    })
+    const requests = []
+    const page = setup(constraints => {
+        requests.push(constraints.audio)
+        return constraints.audio ? recordingMedia : Promise.resolve(sources[requests.length === 1 ? 0 : 2])
+    })
+    t.after(() => page.restore())
+    await import(`../static/js/app.js?recording-recovery=${++lifecycleFixture}`)
+    await tick()
+    page.ready()
+    await tick()
+    assert.equal(state.stream, sources[0])
+    const [recording] = page.elements.btnRecord.emit('click')
+    assert.deepEqual(requests, [false, true])
+    return { page, sources, requests, recording, resolveRecording, rejectRecording }
+}
+
+test('returning before cancelled recording startup settles restores the camera preview', async t => {
+    const { page, sources, requests, recording, resolveRecording } = await recordingStartupFixture(t)
+    await page.visibility(true)
+    await page.visibility(false)
+    assert.deepEqual(requests, [false, true])
+    resolveRecording(sources[1])
+    await tick()
+    assert.equal(sources[1].track.stopped, true)
+    assert.deepEqual(requests, [false, true, false])
+    await page.visibility(false)
+    assert.deepEqual(requests, [false, true, false])
+    page.ready()
+    await recording
+    assert.equal(state.stream, sources[2])
+    assert.equal(state.isRecording, false)
+    assert.equal(state.videoStarting, false)
+    assert.doesNotMatch(page.elements.message.textContent, /Camera nu este disponibilă/)
+})
+
+test('cancelled recording stays stopped in the background and resumes preview only on return', async t => {
+    const { page, sources, requests, recording, resolveRecording } = await recordingStartupFixture(t)
+    await page.visibility(true)
+    resolveRecording(sources[1])
+    await recording
+    assert.deepEqual(requests, [false, true])
+    assert.equal(state.stream, null)
+    assert.equal(state.videoStarting, false)
+    assert.equal(sources[0].track.stopped, true)
+    assert.equal(sources[1].track.stopped, true)
+    assert.equal(page.elements.message.textContent, '')
+
+    const returning = page.visibility(false)
+    await tick()
+    assert.deepEqual(requests, [false, true, false])
+    page.ready()
+    await returning
+    assert.equal(state.stream, sources[2])
+})
+
+test('cancelled recording preserves an unconfirmed capture or the selected-photo mode', async t => {
+    for (const mode of ['unconfirmed capture', 'selected photos']) await t.test(mode, async t => {
+        const { page, sources, requests, recording, resolveRecording } = await recordingStartupFixture(t)
+        const photo = new File(['kept'], 'photo.jpg', { type: 'image/jpeg' })
+        await page.visibility(true)
+        await page.visibility(false)
+        if (mode === 'unconfirmed capture') {
+            state.capturedFile = photo
+            state.unconfirmedUploads.add(photo)
+            page.elements.preview.src = 'blob:kept-photo'
+        } else {
+            state.selectedPhotos = [{ file: photo }]
+            document.body.classList.add('photo-selection-ready')
+        }
+        document.body.classList.add('capture-ready')
+        page.elements.message.textContent = 'Fișierul este disponibil pentru reîncercare.'
+
+        resolveRecording(sources[1])
+        await recording
+        assert.deepEqual(requests, [false, true])
+        assert.equal(sources[1].track.stopped, true)
+        assert.equal(state.stream, null)
+        assert.equal(page.elements.message.textContent, 'Fișierul este disponibil pentru reîncercare.')
+        if (mode === 'unconfirmed capture') {
+            assert.equal(state.capturedFile, photo)
+            assert.equal(state.unconfirmedUploads.has(photo), true)
+            assert.equal(page.elements.preview.src, 'blob:kept-photo')
+        } else {
+            assert.equal(state.selectedPhotos[0].file, photo)
+        }
+    })
+})
+
+test('stale recording startup leaves a newer camera request alone', async t => {
+    for (const ready of [false, true]) await t.test(ready ? 'new preview is ready' : 'new preview is pending', async t => {
+        const { page, sources, requests, recording, resolveRecording } = await recordingStartupFixture(t)
+        await page.visibility(true)
+        await page.visibility(false)
+        const next = startCamera()
+        await tick()
+        if (ready) {
+            page.ready()
+            await next
+        }
+        page.elements.message.textContent = 'Cameră nouă'
+        resolveRecording(sources[1])
+        await recording
+        assert.equal(state.isRecording, false)
+        assert.equal(state.mediaRecorder, null)
+        assert.equal(sources[1].track.stopped, true)
+        assert.deepEqual(requests, [false, true, false])
+        assert.equal(page.elements.message.textContent, 'Cameră nouă')
+        if (!ready) {
+            assert.equal(state.stream, null)
+            page.ready()
+            await next
+        }
+        assert.equal(state.stream, sources[2])
+        assert.equal(sources[2].track.stopped, false)
+    })
+})
+
+test('microphone permission denial keeps the existing unavailable-camera feedback', async t => {
+    const { page, requests, recording, rejectRecording } = await recordingStartupFixture(t)
+    rejectRecording(new DOMException('Permission denied', 'NotAllowedError'))
+    await recording
+    assert.deepEqual(requests, [false, true])
+    assert.equal(state.stream, null)
+    assert.equal(state.isRecording, false)
+    assert.equal(state.videoStarting, false)
+    assert.equal(page.elements.message.textContent, 'Camera nu este disponibilă.')
+})
 
 test('camera container has fixed geometry and video stays hidden until first frame', async () => {
     const css = readFileSync(new URL('../static/css/camera.css', import.meta.url), 'utf8')

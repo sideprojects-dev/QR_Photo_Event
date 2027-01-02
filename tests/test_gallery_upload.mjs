@@ -15,7 +15,7 @@ import {
     clearSelectionPreviewUrls,
     replacePreviewObjectUrl
 } from '../static/js/preview_urls.js?v=2'
-import { startCamera } from '../static/js/camera.js?v=18'
+import { startCamera } from '../static/js/camera.js?v=19'
 import { takePhoto } from '../static/js/photo.js'
 import { loadGallery, refreshGallery } from '../static/js/gallery.js?v=12'
 import { updateSendButton } from '../static/js/upload_cooldown.js?v=1'

@@ -1,5 +1,5 @@
 import { state } from './state.js?v=8'
-import { startCamera } from './camera.js?v=18'
+import { startCamera } from './camera.js?v=19'
 import { loadGallery, setGalleryRecovery } from './gallery.js?v=12'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
@@ -10,7 +10,7 @@ import {
     markSelectedPhotoUploaded,
     renderSelectedPhotos,
     updateSelectedPhotoStatus
-} from './gallery_upload.js?v=7'
+} from './gallery_upload.js?v=8'
 
 const CHECK_GALLERY = 'Actualizează galeria înainte de a reîncerca. Fișierul poate fi deja salvat.'
 const UNCONFIRMED_MESSAGE = `Salvarea nu a putut fi confirmată. ${CHECK_GALLERY}`

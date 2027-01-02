@@ -1,9 +1,11 @@
 import { state } from './state.js?v=8'
 import { updateSendButton } from './upload_cooldown.js?v=1'
 import {
+    cameraStartOutcome,
+    restoreCameraPreview,
     startCamera,
     stopCamera
-} from './camera.js?v=18'
+} from './camera.js?v=19'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 import { createMirroredVideoStream } from './mirrored_video.js?v=1'
 
@@ -43,28 +45,21 @@ export async function toggleVideo() {
         document.body.classList.contains('uploading')) return
 
     state.videoStarting = true
+    let outcome
     try {
-        await startRecording()
+        // Preview-ul foto nu ține microfonul pornit.
+        outcome = cameraStartOutcome(await startCamera({ withAudio: true }))
+        if (outcome === 'ready') startRecording()
+        if (outcome === 'unavailable') {
+            document.getElementById('message').textContent = 'Camera nu este disponibilă.'
+        }
     } finally {
         state.videoStarting = false
     }
+    if (outcome === 'cancelled') await restoreCameraPreview()
 }
 
-async function startRecording() {
-    // Preview-ul foto nu mai ține microfonul pornit.
-    // Îl pornim doar când utilizatorul începe efectiv filmarea.
-    await startCamera({
-        withAudio: true
-    })
-
-    if (!state.stream) {
-        document.getElementById(
-            'message'
-        ).textContent =
-            'Camera nu este disponibilă.'
-        return
-    }
-
+function startRecording() {
     state.recordedChunks = []
 
     const mimeType =

@@ -1,5 +1,5 @@
 import { state } from './state.js?v=8'
-import { stopCamera } from './camera.js?v=18'
+import { stopCamera } from './camera.js?v=19'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
 import { updateSendButton } from './upload_cooldown.js?v=1'
 
