@@ -1,6 +1,7 @@
 import { state } from './state.js?v=8'
 import { stopCamera } from './camera.js?v=18'
 import { replacePreviewObjectUrl } from './preview_urls.js?v=2'
+import { updateSendButton } from './upload_cooldown.js?v=1'
 
 export async function takePhoto() {
     if (state.photoCapture || state.videoStarting || state.isRecording || state.mediaRecorder ||
@@ -352,6 +353,7 @@ export function showPhotoPreview(blob) {
     document.body.classList.add(
         'capture-ready'
     )
+    updateSendButton()
 
     document.getElementById(
         'message'

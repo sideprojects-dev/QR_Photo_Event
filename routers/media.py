@@ -23,7 +23,10 @@ from google_drive import (
     upload_bytes_to_drive,
     upload_file_to_drive
 )
-from upload_limits import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_JPEG_DECODE_BYTES, MAX_VIDEO_BYTES
+from upload_limits import (
+    MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_JPEG_DECODE_BYTES, MAX_VIDEO_BYTES,
+    UPLOAD_BYTES_LIMIT, UPLOAD_ERROR_HEADER,
+)
 
 router = APIRouter(tags=["media"])
 logger = logging.getLogger(__name__)
@@ -308,6 +311,7 @@ def _check_image_size(size, image_format):
         raise HTTPException(
             status_code=413,
             detail=f"Rezoluția fotografiei depășește limita pentru formatul {image_format}.",
+            headers={UPLOAD_ERROR_HEADER: "image_resolution_limit"},
         )
 
 
@@ -324,7 +328,10 @@ def _jpeg_decode_box(image, preview_size):
     coefficient_bytes = mcu_columns * mcu_rows * sum(h * v for h, v in sampling) * 64 * 2
     draft = image.draft(image.mode, preview_size)
     if coefficient_bytes + 4 * image.width * image.height > MAX_JPEG_DECODE_BYTES:
-        raise HTTPException(status_code=413, detail="Rezoluția JPEG depășește bugetul de procesare.")
+        raise HTTPException(
+            status_code=413, detail="Rezoluția JPEG depășește bugetul de procesare.",
+            headers={UPLOAD_ERROR_HEADER: "jpeg_processing_limit"},
+        )
     return draft[1] if draft else None
 
 
@@ -344,7 +351,10 @@ def _prepare_uploaded_image(file, file_size, trace):
         if file_size is None:
             raise ValueError("Could not determine image size")
         if file_size > MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail="Image exceeds the 25 MB limit.")
+            raise HTTPException(
+                status_code=413, detail="Image exceeds the 25 MB limit.",
+                headers={UPLOAD_ERROR_HEADER: UPLOAD_BYTES_LIMIT},
+            )
         if image_format == "WEBP":
             # Pillow's WebP plugin allocates native canvases during open().
             # Use its header reader to enforce the lower upload limit first.
@@ -384,10 +394,11 @@ def _process_uploaded_image(file, file_size, trace):
             detail="Momentan sunt multe fotografii în procesare. Încearcă din nou peste câteva secunde.",
             headers={"Retry-After": "2", "Cache-Control": "no-store"},
         )
+    headers = None
     try:
         return _prepare_uploaded_image(file, file_size, trace)
     except HTTPException as exc:
-        status, detail = exc.status_code, exc.detail
+        status, detail, headers = exc.status_code, exc.detail, exc.headers
     except MemoryError:
         status, detail = 503, "Procesarea fotografiei nu este disponibilă momentan."
     except (OSError, ValueError, SyntaxError, EOFError,
@@ -399,7 +410,7 @@ def _process_uploaded_image(file, file_size, trace):
         finally:
             image_processing_slot.release()
     # Avoid keeping decoder frames and native allocations in the HTTP error.
-    raise HTTPException(status_code=status, detail=detail)
+    raise HTTPException(status_code=status, detail=detail, headers=headers)
 
 
 def validate_video_header(header: bytes, content_type: str) -> None:
@@ -838,7 +849,8 @@ def _process_upload(slug, file, access, trace):
         if file_size > MAX_VIDEO_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail="Video exceeds the 250 MB limit."
+                detail="Video exceeds the 250 MB limit.",
+                headers={UPLOAD_ERROR_HEADER: UPLOAD_BYTES_LIMIT},
             )
 
         file.file.seek(0)

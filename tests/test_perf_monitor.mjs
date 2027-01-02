@@ -67,6 +67,7 @@ test('XHR timings separate upload transfer from server response', async () => {
         globalThis.XMLHttpRequest = class {
             upload = {}
             open() {}
+            getResponseHeader() { return '0' }
             send() {
                 queueMicrotask(() => {
                     this.upload.onload()

@@ -1,4 +1,5 @@
 import { state } from './state.js?v=8'
+import { updateSendButton } from './upload_cooldown.js?v=1'
 import {
     startCamera,
     stopCamera
@@ -352,6 +353,7 @@ export function showVideoPreview(blob) {
     document.body.classList.add(
         'capture-ready'
     )
+    updateSendButton()
 
     stopCamera()
 

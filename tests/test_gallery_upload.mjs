@@ -18,6 +18,7 @@ import {
 import { startCamera } from '../static/js/camera.js?v=18'
 import { takePhoto } from '../static/js/photo.js'
 import { loadGallery, refreshGallery } from '../static/js/gallery.js?v=11'
+import { updateSendButton } from '../static/js/upload_cooldown.js?v=1'
 
 const MEDIA_ID = 'eaa7df25-8f72-4561-ae47-05bb65a18cb8'
 const CONFIRMED = JSON.stringify({ success: true, media: { id: MEDIA_ID } })
@@ -115,6 +116,7 @@ function mockPage() {
             state.unconfirmedUploads.clear()
             state.stream = null
             state.isRecording = false
+            updateSendButton()
             globalThis.document = originalDocument
             globalThis.URL = originalUrl
         }
@@ -599,47 +601,170 @@ test('batch upload retains uncertain and rejected photos and retries only pendin
     }
 })
 
-test('429 explains overload and keeps the photo for a manual retry', async () => {
-    const page = mockPage()
-    const originalWindow = globalThis.window
-    const originalXhr = globalThis.XMLHttpRequest
-    const originalFetch = globalThis.fetch
-    const file = selectedFile('photo.jpg', 'image/jpeg')
-    let requests = 0
-    globalThis.window = { EVENT_SLUG: 'event', EVENT_ACCESS: 'access-code' }
-    globalThis.fetch = async () => ({
-        ok: true,
-        json: async () => ({ items: [], pagination: { has_more: false } })
+test('429 honors Retry-After and permits only manual continuation', async t => {
+    const now = Date.UTC(2024, 0, 1)
+    for (const [label, header, delay] of [
+        ['two seconds', '2', 2000],
+        ['longer delay', '45', 45000],
+        ['missing header', null, 2000],
+        ['invalid header', '-1', 2000],
+        ['unrepresentable delay', '99999999999999999999999', 2000],
+        ['future HTTP-date', new Date(now + 6000).toUTCString(), 6000],
+        ['expired HTTP-date', new Date(now - 1000).toUTCString(), 0]
+    ]) await t.test(label, async t => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+        const page = mockPage()
+        const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest }
+        const file = selectedFile('photo.jpg', 'image/jpeg')
+        let requests = 0
+        globalThis.window = { EVENT_SLUG: 'event', EVENT_ACCESS: 'access-code' }
+        globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
+        globalThis.XMLHttpRequest = class {
+            upload = {}
+            open() {}
+            getResponseHeader(name) {
+                assert.equal(name, 'Retry-After')
+                return header
+            }
+            send() {
+                this.status = ++requests === 1 ? 429 : 200
+                this.responseText = CONFIRMED
+                this.onload()
+            }
+        }
+        try {
+            page.elements.galleryFileInput.files = [file]
+            handleGalleryFileChange({ currentTarget: page.elements.galleryFileInput })
+            await sendFile()
+            assert.equal(requests, 1)
+            assert.equal(state.selectedPhotos[0].file, file)
+            assert.equal(state.selectedPhotos[0].status, 'error')
+            assert.match(state.selectedPhotos[0].error, /multe încărcări/)
+            if (delay) {
+                assert.equal(page.elements.btnSend.disabled, true)
+                assert.match(page.elements.btnSend.textContent, new RegExp(`${delay / 1000} s$`))
+                t.mock.timers.tick(delay - 1)
+                await sendFile()
+                assert.equal(requests, 1)
+                assert.equal(page.elements.btnSend.disabled, true)
+                t.mock.timers.tick(1)
+            }
+            assert.equal(page.elements.btnSend.disabled, false)
+            assert.equal(requests, 1)
+            await sendFile()
+            await loadGallery()
+            assert.equal(requests, 2)
+            assert.equal(state.selectedPhotos[0].status, 'success')
+        } finally {
+            page.restore()
+            Object.assign(globalThis, originals)
+        }
     })
+})
+
+test('batch pauses at each 429 and sends neither confirmed files nor automatic retries for uncertain results', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2024, 0, 1) })
+    const page = mockPage()
+    const originals = { window: globalThis.window, fetch, XMLHttpRequest: globalThis.XMLHttpRequest }
+    const files = ['first.jpg', 'second.jpg', 'third.jpg', 'last.jpg'].map(name =>
+        selectedFile(name, 'image/jpeg')
+    )
+    const requests = []
+    const responses = [[200], [429, '2'], [429, '4'], [503], ['network error'], [200]]
+    globalThis.window = { EVENT_SLUG: 'event' }
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
     globalThis.XMLHttpRequest = class {
         upload = {}
         open() {}
-        send() {
-            requests++
-            queueMicrotask(() => {
-                this.status = requests === 1 ? 429 : 200
-                this.responseText = CONFIRMED
-                this.onload()
-            })
+        getResponseHeader() { return this.retryAfter }
+        send(form) {
+            requests.push(form.get('file'))
+            const [status, retryAfter] = responses.shift()
+            if (status === 'network error') {
+                this.onerror()
+                return
+            }
+            this.status = status
+            this.retryAfter = retryAfter
+            this.responseText = CONFIRMED
+            this.onload()
         }
     }
     try {
-        page.elements.galleryFileInput.files = [file]
+        page.elements.galleryFileInput.files = files
         handleGalleryFileChange({ currentTarget: page.elements.galleryFileInput })
         await sendFile()
-        assert.equal(requests, 1)
-        assert.equal(state.selectedPhotos[0].file, file)
-        assert.equal(state.selectedPhotos[0].status, 'error')
-        assert.match(state.selectedPhotos[0].error, /multe încărcări/)
+        assert.deepEqual(requests, files.slice(0, 2))
+        assert.deepEqual(state.selectedPhotos.map(photo => photo.status), ['success', 'error', 'pending', 'pending'])
+        assert.match(page.elements.message.textContent, /Lotul a fost suspendat/)
+        t.mock.timers.tick(2000)
+        assert.equal(requests.length, 2)
         await sendFile()
-        assert.equal(requests, 2)
-        assert.equal(state.selectedPhotos[0].status, 'success')
+        assert.deepEqual(requests, [files[0], files[1], files[1]])
+        t.mock.timers.tick(3999)
+        await sendFile()
+        assert.equal(requests.length, 3)
+        t.mock.timers.tick(1)
+        await sendFile()
+        await loadGallery()
+        assert.deepEqual(requests, [files[0], files[1], files[1], files[1], files[2], files[3]])
+        assert.deepEqual(state.selectedPhotos.map(photo => photo.file), [null, files[1], files[2], null])
+        assert.deepEqual(state.selectedPhotos.map(photo => photo.status),
+            ['success', 'uncertain', 'uncertain', 'success'])
+        t.mock.timers.tick(10000)
+        assert.equal(requests.length, 6)
     } finally {
         page.restore()
-        globalThis.window = originalWindow
-        globalThis.XMLHttpRequest = originalXhr
-        globalThis.fetch = originalFetch
+        Object.assign(globalThis, originals)
     }
+})
+
+test('reset or removing the last photo clears countdown UI but preserves the event cooldown', async t => {
+    for (const [label, discard] of [
+        ['reset', retakeCapture], ['remove', () => removeSelectedPhoto(state.selectedPhotos[0].id)]
+    ]) await t.test(label, async t => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2024, 0, 1) })
+        const page = mockPage()
+        const originals = { window: globalThis.window, XMLHttpRequest: globalThis.XMLHttpRequest, fetch }
+        const input = page.elements.galleryFileInput
+        let requests = 0
+        globalThis.window = { EVENT_SLUG: 'event' }
+        globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) })
+        globalThis.XMLHttpRequest = class {
+            upload = {}
+            open() {}
+            getResponseHeader() { return '2' }
+            send() {
+                this.status = ++requests === 1 ? 429 : 200
+                this.responseText = CONFIRMED
+                this.onload()
+            }
+        }
+        try {
+            input.files = [selectedFile('one.jpg', 'image/jpeg')]
+            handleGalleryFileChange({ currentTarget: input })
+            await sendFile()
+            await discard()
+            assert.equal(state.selectedPhotos.length, 0)
+            assert.equal(page.elements.btnSend.textContent, 'Trimite')
+            const lookup = t.mock.method(document, 'getElementById')
+            t.mock.timers.tick(1000)
+            assert.equal(lookup.mock.callCount(), 0)
+            input.files = [selectedFile('two.jpg', 'image/jpeg')]
+            handleGalleryFileChange({ currentTarget: input })
+            await sendFile()
+            assert.equal(requests, 1)
+            assert.match(page.elements.btnSend.textContent, /1 s/)
+            t.mock.timers.tick(1000)
+            assert.equal(page.elements.btnSend.disabled, false)
+            await sendFile()
+            await loadGallery()
+            assert.equal(requests, 2)
+        } finally {
+            page.restore()
+            Object.assign(globalThis, originals)
+        }
+    })
 })
 
 test('camera request finishing after a file selection releases its stream', async () => {
@@ -732,7 +857,7 @@ test('capture is cleared only after an explicit upload confirmation', async t =>
         cases.push([`invalid ID ${JSON.stringify(id)}`, 200,
             JSON.stringify({ success: true, media: { id } }), 'uncertain'])
     }
-    for (const status of [400, 413, 422, 429, 500, 503]) {
+    for (const status of [400, 413, 422, 500, 503]) {
         cases.push([`HTTP ${status}`, status, CONFIRMED,
             status < 500 ? 'rejected' : 'uncertain'])
     }
@@ -798,4 +923,42 @@ test('capture is cleared only after an explicit upload confirmation', async t =>
             }
         })
     }
+})
+
+test('413 shows the known limit reason without relaying raw server details', async t => {
+    for (const [code, message] of [
+        ['upload_bytes_limit', /încărcare este prea mare/],
+        ['image_resolution_limit', /Rezoluția fotografiei/],
+        ['jpeg_processing_limit', /JPEG necesită prea multă memorie/],
+        ['unknown_limit', /depășește limita permisă/],
+        [null, /depășește limita permisă/]
+    ]) await t.test(String(code), async () => {
+        const page = mockPage()
+        const originals = { window: globalThis.window, XMLHttpRequest: globalThis.XMLHttpRequest }
+        const photo = selectedFile('photo.jpg', 'image/jpeg')
+        globalThis.window = { EVENT_SLUG: 'event' }
+        globalThis.XMLHttpRequest = class {
+            upload = {}
+            open() {}
+            getResponseHeader(name) {
+                assert.equal(name, 'X-Upload-Error')
+                return code
+            }
+            send() {
+                this.status = 413
+                this.responseText = '<html>internal detail</html>'
+                this.onload()
+            }
+        }
+        try {
+            state.capturedFile = photo
+            await sendFile()
+            assert.equal(state.capturedFile, photo)
+            assert.match(page.elements.message.textContent, message)
+            assert.doesNotMatch(page.elements.message.textContent, /internal detail/)
+        } finally {
+            page.restore()
+            Object.assign(globalThis, originals)
+        }
+    })
 })

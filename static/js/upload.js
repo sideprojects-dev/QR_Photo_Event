@@ -4,6 +4,7 @@ import { loadGallery, setGalleryRecovery } from './gallery.js?v=11'
 import { clearPreviewObjectUrl } from './preview_urls.js?v=2'
 import { withEventAccess } from './guest_access.js?v=1'
 import { perfStart, perfRecord } from './perf_monitor.js?v=1'
+import { pauseUploads, updateSendButton, uploadWaitMs } from './upload_cooldown.js?v=1'
 import {
     clearSelectedPhotos,
     markSelectedPhotoUploaded,
@@ -14,6 +15,11 @@ import {
 const CHECK_GALLERY = 'Actualizează galeria înainte de a reîncerca. Fișierul poate fi deja salvat.'
 const UNCONFIRMED_MESSAGE = `Salvarea nu a putut fi confirmată. ${CHECK_GALLERY}`
 const MEDIA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const UPLOAD_LIMIT_MESSAGES = {
+    upload_bytes_limit: 'Fișierul sau cererea de încărcare este prea mare. Alege un fișier mai mic.',
+    image_resolution_limit: 'Rezoluția fotografiei este prea mare pentru formatul ales.',
+    jpeg_processing_limit: 'Acest JPEG necesită prea multă memorie pentru procesare. Alege o fotografie cu rezoluție mai mică.'
+}
 
 export async function sendFile() {
     const pendingPhotos = state.selectedPhotos.some(
@@ -23,6 +29,10 @@ export async function sendFile() {
         (!state.capturedFile && !pendingPhotos) ||
         document.body.classList.contains('uploading')
     ) {
+        return
+    }
+    if (uploadWaitMs() > 0) {
+        updateSendButton()
         return
     }
 
@@ -109,8 +119,6 @@ export async function sendFile() {
             if (!uncertain && state.unconfirmedUploads.has(sentFile)) {
                 message.textContent += ` ${CHECK_GALLERY}`
             }
-            sendButton.disabled = false
-            retakeButton.disabled = false
             showUploadProgress(
                 getCurrentProgress(),
                 uncertain ? 'Salvare neconfirmată' : 'Încărcare respinsă'
@@ -136,7 +144,7 @@ export async function sendFile() {
         document.body.classList.remove(
             'uploading'
         )
-        sendButton.disabled = false
+        updateSendButton()
         retakeButton.disabled = false
         galleryButton.disabled = false
     }
@@ -152,6 +160,7 @@ async function sendSelectedPhotos(eventSlug, message) {
     let succeeded = 0
     let rejected = 0
     let uncertain = 0
+    let paused = false
 
     sendButton.disabled = true
     retakeButton.disabled = true
@@ -199,6 +208,10 @@ async function sendSelectedPhotos(eventSlug, message) {
                 if (photo.status === 'uncertain') uncertain++
                 else rejected++
                 updateSelectedPhotoStatus(photo)
+                if (result.rateLimited) {
+                    paused = true
+                    break
+                }
             } catch (err) {
                 photo.status = 'error'
                 photo.error = err.message || 'Încărcarea a eșuat.'
@@ -213,19 +226,23 @@ async function sendSelectedPhotos(eventSlug, message) {
         if (uncertain) {
             message.textContent += ` ${CHECK_GALLERY}`
         }
-        showUploadProgress(100, uncertain || rejected ? 'Încărcare finalizată parțial' : 'Gata')
+        if (paused) {
+            message.textContent += ' Lotul a fost suspendat. Continuă manual când butonul de trimitere redevine disponibil.'
+            showUploadProgress(getCurrentProgress(), 'Lot suspendat')
+        } else {
+            showUploadProgress(100, uncertain || rejected ? 'Încărcare finalizată parțial' : 'Gata')
+        }
         if (succeeded) void loadGallery(true)
     } finally {
         document.body.classList.remove('uploading')
         galleryButton.disabled = false
         retakeButton.disabled = false
-        sendButton.disabled = !state.selectedPhotos.some(photo => photo.file)
-        sendButton.textContent = uncertain || rejected ? 'Reîncearcă' : 'Trimite'
+        updateSendButton()
         renderSelectedPhotos()
     }
 }
 
-function uploadResponse(status, responseText) {
+function uploadResponse(status, responseText, getHeader) {
     if (status >= 200 && status < 300) {
         let data
         try {
@@ -241,12 +258,24 @@ function uploadResponse(status, responseText) {
             return { outcome: 'rejected', message: 'Serverul a respins încărcarea.' }
         }
     } else if (status >= 400 && status < 500 && status !== 408) {
+        if (status === 429) {
+            pauseUploads(getHeader('Retry-After'))
+            return {
+                outcome: 'rejected',
+                rateLimited: true,
+                message: 'Momentan sunt multe încărcări în desfășurare. Reîncearcă atunci când butonul redevine disponibil.'
+            }
+        }
+        if (status === 413) {
+            const code = getHeader('X-Upload-Error')
+            const message = Object.hasOwn(UPLOAD_LIMIT_MESSAGES, code)
+                ? UPLOAD_LIMIT_MESSAGES[code] : 'Fișierul depășește limita permisă.'
+            return { outcome: 'rejected', message }
+        }
         const messages = {
             400: 'Serverul a respins fișierul. Verifică dacă este valid și într-un format acceptat.',
             404: 'Evenimentul sau codul de acces nu mai este valid.',
-            413: 'Fișierul depășește limita permisă.',
-            422: 'Serverul a respins cererea de încărcare.',
-            429: 'Momentan sunt multe încărcări în desfășurare. Încearcă din nou peste câteva secunde.'
+            422: 'Serverul a respins cererea de încărcare.'
         }
         return { outcome: 'rejected', message: messages[status] || 'Serverul a respins încărcarea.' }
     }
@@ -313,7 +342,7 @@ function uploadWithProgress(
             }
 
             xhr.onload = () => {
-                const result = uploadResponse(xhr.status, xhr.responseText)
+                const result = uploadResponse(xhr.status, xhr.responseText, name => xhr.getResponseHeader?.(name))
                 let outcome = 'http_error'
                 if (xhr.status >= 200 && xhr.status < 300) {
                     outcome = result.outcome === 'confirmed' ? 'ok' : result.outcome
@@ -435,11 +464,6 @@ function resetCapturedMedia() {
         'galleryFileInput'
     ).value = ''
 
-    const sendButton =
-        document.getElementById(
-            'btnSend'
-        )
-
     const retakeButton =
         document.getElementById(
             'btnRetake'
@@ -460,7 +484,6 @@ function resetCapturedMedia() {
             'previewVideo'
         )
 
-    sendButton.disabled = false
     retakeButton.disabled = false
 
     preview.style.display = 'none'

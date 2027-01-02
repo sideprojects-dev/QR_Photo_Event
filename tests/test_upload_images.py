@@ -65,6 +65,7 @@ class ImageUploadTests(unittest.TestCase):
         with patch.object(media, "MAX_IMAGE_BYTES", 8):
             response = self.upload(b"123456789", "image/jpeg")
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "upload_bytes_limit")
 
     def test_valid_jpeg_reaches_storage(self):
         buffer = io.BytesIO()
@@ -231,6 +232,8 @@ class ImageVariantTests(unittest.TestCase):
                             self.url, files={"file": ("photo", image_bytes, f"image/{fmt.lower()}")}
                         )
                     self.assertEqual(response.status_code, status)
+                    if status == 413:
+                        self.assertEqual(response.headers["X-Upload-Error"], "image_resolution_limit")
                     self.assertEqual(original.call_count, int(status == 200))
                     self.assertEqual(encode.call_count, 2 if status == 200 else 0)
                     # The WebP canvas must be checked before invoking the native decoder.
@@ -242,6 +245,7 @@ class ImageVariantTests(unittest.TestCase):
         with patch("PIL.PngImagePlugin.PngImageFile.load") as decode:
             response = self.client.post(self.url, files={"file": ("photo.png", photo, "image/png")})
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "image_resolution_limit")
         decode.assert_not_called()
         self.drive.assert_not_called()
 
@@ -263,6 +267,8 @@ class ImageVariantTests(unittest.TestCase):
                         self.url, files={"file": ("photo.jpg", photo, "image/jpeg")}
                     )
                 self.assertEqual(response.status_code, expected)
+                if expected == 413:
+                    self.assertEqual(response.headers["X-Upload-Error"], "jpeg_processing_limit")
                 self.assertEqual(original.call_count, int(expected == 200))
 
     def test_each_variant_generation_can_fail_without_losing_the_original(self):

@@ -41,6 +41,12 @@ Pe Render, limitele pot fi
 configurate prin `UPLOAD_MAX_ACTIVE`, `UPLOADS_PER_MINUTE` și `UPLOAD_BURST`
 (numere întregi pozitive). Cererile care depășesc limita primesc HTTP 429 și
 `Retry-After`; invitații pot reîncerca manual, fără retransmitere automată.
+La HTTP 429, interfața suspendă lotul și permite continuarea manuală după
+termenul din `Retry-After`. Serverul indică 2 secunde când capacitatea este
+ocupată sau timpul de refacere a cotei, în secunde, pentru limitarea de ritm.
+Interfața acceptă și o dată HTTP standard. Dacă antetul lipsește ori este
+invalid, așteptarea este de 2 secunde. Un termen expirat permite continuarea
+imediată. Fișierele confirmate sunt excluse la continuarea lotului.
 Limitele sunt globale pentru fiecare proces, fără identificare după IP sau
 codul QR, astfel încât invitații de pe aceeași rețea nu împart o cotă personală.
 Cu mai multe procese sau instanțe, fiecare aplică propriile limite; pentru o
@@ -50,6 +56,11 @@ Serverul verifică rezoluția fotografiei înainte de decodarea completă. Limit
 sunt 50 MP pentru JPEG, 25 MP pentru PNG și 13 MP pentru WebP. Pentru JPEG se
 aplică și un buget de 200 MiB pentru coeficienții decodorului și bufferul de
 pixeli. O fotografie peste buget primește HTTP 413.
+Răspunsurile 413 identifică motivul în antetul `X-Upload-Error`.
+`upload_bytes_limit` indică limita fișierului sau a cererii.
+`image_resolution_limit` indică limita de pixeli a formatului.
+`jpeg_processing_limit` indică bugetul estimat al decodorului JPEG.
+Răspunsul păstrează corpul existent.
 
 Fiecare proces admite o singură procesare de imagine simultan. Dacă aceasta
 este ocupată, o altă fotografie primește HTTP 429 cu `Retry-After: 2` și poate

@@ -62,6 +62,7 @@ class VideoUploadTests(unittest.TestCase):
         with patch.object(media, "MAX_VIDEO_BYTES", 8):
             response, drive_calls, _ = self.upload(b"123456789", "video/mp4")
         self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.headers["X-Upload-Error"], "upload_bytes_limit")
         self.assertEqual(drive_calls, 0)
 
     def test_mp4_header_reaches_storage_with_canonical_extension(self):
